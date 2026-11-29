@@ -478,7 +478,7 @@ EMSCRIPTEN_KEEPALIVE int web_destroy(int id) {
     localMP.ClearPacketControl(id);
     return 0;
 }
-EMSCRIPTEN_KEEPALIVE int web_load_rom(int id, const melonDS::u8* data, int length) {
+EMSCRIPTEN_KEEPALIVE int web_load_rom(int id, const melonDS::u8* data, int length, int startPaused = 0) {
     auto* inst = get(id);
     if (!inst || !data || length < 0x200 || length > 512 * 1024 * 1024) return -1;
     auto cart = melonDS::NDSCart::ParseROM(data, length, inst);
@@ -512,8 +512,8 @@ EMSCRIPTEN_KEEPALIVE int web_load_rom(int id, const melonDS::u8* data, int lengt
     inst->nds->Start();
     inst->completedFrames = inst->nds->NumFrames;
     inst->romLoaded = true;
-    inst->paused = false;
-    inst->wake.notify_one();
+    inst->paused = startPaused != 0;
+    if (!startPaused) inst->wake.notify_one();
     return 0;
 }
 EMSCRIPTEN_KEEPALIVE int web_reset(int id) {

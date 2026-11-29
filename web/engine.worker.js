@@ -244,9 +244,12 @@ function execute(name, args) {
     stateWarning(id, null);
     debugWaiters.get(id)?.reject(Error('ROM replaced during debugger operation'));
     const rom = new Uint8Array(args.bytes);
+    const startPaused = args.startPaused === true;
     return withBytes(rom, pointer => {
-      success(call('web_load_rom', id, pointer, rom.length), name);
-      romLoaded.add(id); paused.delete(id); freezes[id].clear(); masks[id] = 0xfff;
+      success(call('web_load_rom', id, pointer, rom.length, startPaused ? 1 : 0), name);
+      romLoaded.add(id);
+      if (startPaused) paused.add(id); else paused.delete(id);
+      freezes[id].clear(); masks[id] = 0xfff;
       lastFrames.set(id, call('web_peek_frame_number', id)); return { instanceId: id };
     });
   }

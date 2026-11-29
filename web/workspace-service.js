@@ -6,12 +6,14 @@ export function createWorkspaceService({ api, backend, network, readUI, restoreU
     busy = true;
     try { return await action(); } finally { busy = false; }
   }
-  const pauseAll = async () => {
+  const pauseInstances = async () => {
     const statuses = await Promise.all((await api.listInstances()).map(instanceId => api.status({ instanceId })));
-    await Promise.all(statuses.map(({ instanceId }) => api.pause({ instanceId })));
+    await Promise.all(statuses.filter(status => !status.paused).map(({ instanceId }) => api.pause({ instanceId })));
+    return statuses;
+  };
+  const suspendNetwork = async () => {
     await backend.execute('workspaceFlush'); await network.suspend();
     await backend.execute('workspacePacketSuspend');
-    return statuses;
   };
   const resume = async statuses => {
     await backend.execute('workspacePacketResume');
@@ -20,8 +22,9 @@ export function createWorkspaceService({ api, backend, network, readUI, restoreU
   };
   return Object.freeze({
     export: () => exclusive(async () => {
-      const statuses = await pauseAll();
+      const statuses = await pauseInstances();
       try {
+        await suspendNetwork();
         const sourceRoms = await backend.execute('workspaceRoms'), roms = [], romIndex = new Map();
         const instances = [];
         for (const status of statuses) {
@@ -55,19 +58,19 @@ export function createWorkspaceService({ api, backend, network, readUI, restoreU
         if (record.data?.slots?.length !== 10 || !record.data.system) throw Error('Missing .mel state');
       }
       await beforeRestore?.();
-      return network.withProxyReset(undefined, async () => {
-        await pauseAll();
-        try {
+      const previous = await pauseInstances();
+      let replacing = false;
+      try {
+        return await network.withProxyReset(undefined, async () => {
+          await suspendNetwork();
+          replacing = true;
           network.restore([]);
           for (const instanceId of await api.listInstances()) await api.destroyInstance({ instanceId });
           for (const record of saved.instances) {
             const instanceId = record.instanceId;
             await api.createInstance({ instanceId });
             for (const [kind, data] of Object.entries(record.data.system)) await api.loadSystemFile({ instanceId, kind, file: new Blob([data]), preserveMac: true });
-            if (record.loaded) {
-              await api.loadRom({ instanceId, file: saved.roms[record.rom] });
-              await api.pause({ instanceId });
-            }
+            if (record.loaded) await api.loadRom({ instanceId, file: saved.roms[record.rom], startPaused: true });
             await backend.execute('workspaceRestore', { instanceId, data: record.data });
           }
           await network.files.restore(saved.files);
@@ -77,12 +80,15 @@ export function createWorkspaceService({ api, backend, network, readUI, restoreU
           await restoreUI(saved.ui, saved.scripts || []);
           await resume(saved.instances);
           return { instances: saved.instances.map(record => record.instanceId), scripts: saved.scripts?.length || 0 };
-        } catch (error) {
+        });
+      } catch (error) {
+        if (replacing) {
           // Do not run a partially restored workspace after an import error.
-          await Promise.all((await api.listInstances()).map(instanceId => api.pause({ instanceId })));
-          await backend.execute('workspacePacketResume'); network.resume(); throw error;
-        }
-      });
+          await pauseInstances();
+          await resume([]);
+        } else await resume(previous);
+        throw error;
+      }
     })
   });
 }

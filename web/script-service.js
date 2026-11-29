@@ -34,7 +34,7 @@ function checkedCode(code) {
   assertSafeScriptSource(code);
 }
 
-export function createScriptBackend(native, { loadState = args => native.execute('loadState', args) } = {}) {
+export function createScriptBackend(native, { withProxyReset } = {}) {
   const scripts = new Map();
   const capturedFrames = new Map();
   const romHashes = new Map();
@@ -42,6 +42,22 @@ export function createScriptBackend(native, { loadState = args => native.execute
   let workerSources;
   const subscribers = new Set();
   const packetControl = createPacketControl(native, event => { for (const listener of subscribers) listener(event); }, args => callMcp(args));
+  async function loadState(args) {
+    if (!withProxyReset) return native.execute('loadState', args);
+    const target = { instanceId: args.instanceId };
+    let resume = false;
+    try {
+      return await withProxyReset(target.instanceId, proxyBssids => native.execute('loadState', { ...args, proxyBssids }), async () => {
+        const status = await native.execute('status', target);
+        if (status.loaded && !status.paused) {
+          await native.execute('pause', target);
+          resume = true;
+        }
+      });
+    } finally {
+      if (resume) await native.execute('resume', target);
+    }
+  }
   let eventSerial = 0;
   const sources = async () => {
     if (!workerSources) workerSources = await import('./dist/script-workers.js');

@@ -331,11 +331,12 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
     register,
     registerNetwork,
     createAccessPoint,
-    async withProxyReset(id, load) {
+    async withProxyReset(id, load, pause) {
       const points = id === undefined ? [...accessPoints.values()].flatMap(points => [...points.values()])
         : [...(accessPoints.get(id)?.values() || [])];
       const proxies = points.filter(point => point.proxied);
       if (!proxies.length) return load();
+      await pause?.();
       try {
         const resets = await Promise.allSettled(proxies.map(point => point.resetProxy()));
         const failure = resets.find(reset => reset.status === 'rejected');
