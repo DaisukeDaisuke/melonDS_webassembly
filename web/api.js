@@ -44,7 +44,7 @@ export function createApi(backend) {
   const operations = new Map();
   const api = {};
 
-  const execute = (name, args = {}) => {
+  const execute = (name, args = {}, isCurrent) => {
     if (!args || typeof args !== 'object' || Array.isArray(args)) {
       return Promise.reject(new TypeError('Arguments must be an object'));
     }
@@ -113,6 +113,7 @@ export function createApi(backend) {
     // Barrier across all instances for bulk ROM load. Rejections must not poison the queue.
     const prior = Promise.all(ids.map(id => tails.get(id)?.catch(() => {}) || Promise.resolve()));
     const operation = prior.then(() => {
+      if (isCurrent && !isCurrent()) return;
       if (entry?.cancelled) throw new Error('Operation cancelled before execution');
       if (entry) { entry.status = 'running'; entry.startedAt = Date.now(); }
       return backend.execute(name, entry?.controller ? { ...args, signal: entry.controller.signal } : args);
@@ -139,6 +140,7 @@ export function createApi(backend) {
   for (const name of Object.keys(METHODS)) {
     api[name] = async args => execute(name, args);
   }
+  api.injectNetworkFrame = async (args, isCurrent = undefined) => execute('injectNetworkFrame', args, isCurrent);
   api.toolNames = () => Object.keys(METHODS);
   api.subscribe = listener => {
     if (typeof backend.subscribe !== 'function') throw new Error('Backend does not support events');

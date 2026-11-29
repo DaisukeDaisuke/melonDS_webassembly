@@ -18,7 +18,11 @@ installLanguageSwitcher();
 const $ = selector => document.querySelector(selector);
 const workspace = $('#workspace');
 const layout = loadLayout();
-const backend = createScriptBackend(createWasmBackend());
+const native = createWasmBackend();
+const backend = createScriptBackend(native, {
+  loadState: args => globalThis.melondsVirtualNetwork.withProxyReset(args.instanceId, proxyBssids =>
+    native.execute('loadState', { ...args, proxyBssids }))
+});
 const api = createApi(backend);
 const state = { instances: [], names: new Map(), logs: { 'local-log': [], 'wifi-log': [] }, pending: new Set() };
 const LOG_RETENTION = Object.freeze({ 'local-log': 10000, 'wifi-log': 2000 });

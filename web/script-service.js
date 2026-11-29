@@ -34,7 +34,7 @@ function checkedCode(code) {
   assertSafeScriptSource(code);
 }
 
-export function createScriptBackend(native) {
+export function createScriptBackend(native, { loadState = args => native.execute('loadState', args) } = {}) {
   const scripts = new Map();
   const capturedFrames = new Map();
   const romHashes = new Map();
@@ -443,7 +443,7 @@ export function createScriptBackend(native) {
       if (name === 'loadStateFromBrowser') {
         const slot = args.slot ?? 0;
         const blob = requireMatchingRom(await sessionStore.getRecord({ instanceId: args.instanceId, slot: args.name !== undefined ? `state:${String(args.name).trim()}` : slot }), args.instanceId);
-        const result = await native.execute('loadState', { ...args, slot, bytes: await blob.arrayBuffer() });
+        const result = await loadState({ ...args, slot, bytes: await blob.arrayBuffer() });
         await Promise.all([...scripts.values()].filter(s => s.instanceId === args.instanceId)
           .map(s => dispatch(s, 'stateLoad', { instanceId: args.instanceId, slot }, true)));
         return result;
@@ -465,7 +465,7 @@ export function createScriptBackend(native) {
           }
         }
         const hash = ['loadRom', 'loadRomMany'].includes(name) ? await romHash(args.file) : null;
-        const result = await native.execute(name, args);
+        const result = name === 'loadState' ? await loadState(args) : await native.execute(name, args);
         if (name === 'createInstance') await systemFiles.apply(native, result.instanceId);
         if (['createInstance', 'destroyInstance', 'loadRom', 'loadRomMany', 'loadSystemFile'].includes(name)) {
           const ids = name === 'loadRomMany' ? args.instanceIds : [name === 'createInstance' ? result.instanceId : args.instanceId];

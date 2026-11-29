@@ -21,8 +21,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 
-PROTOCOL = "melonds-ap-v2"
-OPEN_UDP, OPEN_TCP, DATA, CLOSE, FIN, FAILED, WINDOW = range(1, 8)
+PROTOCOL = "melonds-ap-v3"
+OPEN_UDP, OPEN_TCP, DATA, CLOSE, FIN, FAILED, WINDOW, RESET = range(1, 9)
 HEADER = struct.Struct("!BI")
 PORT = struct.Struct("!H")
 CREDIT = struct.Struct("!I")
@@ -66,7 +66,7 @@ async def udp_flow(target, port, broadcast, flow, send):
                     ready.register(sock, selectors.EVENT_READ)
                     while not stopped.is_set():
                         # The timeout lets the receiver stop when its flow closes.
-                        if not ready.select(0.1):
+                        if not ready.select(0.1) or stopped.is_set():
                             continue
                         try:
                             datagram = sock.recvfrom(MAX_DATAGRAM)
@@ -146,6 +146,9 @@ async def tcp_flow(target, port, flow, send):
 
     try:
         await run_pumps(read(), write())
+    except asyncio.CancelledError:
+        writer.transport.abort()
+        raise
     finally:
         writer.close()
         with suppress(OSError, TimeoutError):
@@ -170,6 +173,15 @@ async def bridge(websocket, target):
         if flow_id:
             await send(FAILED, flow_id)
 
+    async def stop_flows():
+        flows.clear()
+        remaining = list(tasks)
+        for task in remaining:
+            # A CLOSE may already be waiting for its UDP thread to join.
+            if not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*remaining, return_exceptions=True)
+
     async def run(flow_id, flow, port, broadcast=False):
         async def relay(kind, data=b""):
             return await send(kind, flow_id, data)
@@ -193,6 +205,11 @@ async def bridge(websocket, target):
             kind, flow_id = HEADER.unpack_from(frame)
             payload = frame[HEADER.size:]
             flow = flows.get(flow_id)
+
+            if kind == RESET and flow_id == 0 and not payload:
+                await stop_flows()
+                await send(RESET, 0)
+                continue
 
             tcp_open = kind == OPEN_TCP and len(payload) == PORT.size
             udp_open = kind == OPEN_UDP and len(payload) == PORT.size + 1 and payload[-1] in (0, 1)
@@ -235,10 +252,7 @@ async def bridge(websocket, target):
     except ConnectionClosed:
         pass
     finally:
-        remaining = list(tasks)
-        for task in remaining:
-            task.cancel()
-        await asyncio.gather(*remaining, return_exceptions=True)
+        await stop_flows()
 
 
 def print_proxy_url(url):

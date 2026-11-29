@@ -48,14 +48,14 @@ void WebNetClear(int instanceId) {
     netPending[instanceId].clear();
     netOutgoing.erase(std::remove_if(netOutgoing.begin(), netOutgoing.end(), [=](const WebNetFrame& frame) { return frame.instanceId == instanceId; }), netOutgoing.end());
 }
-void WebNetClearAccessPoint(int instanceId, const u8* bssid) {
+void WebNetClearAccessPoint(int instanceId, const u8* bssid, bool clearLog) {
     std::lock_guard<std::mutex> lock(netLock);
     auto matches = [&](const WebNetFrame& frame) {
         return frame.instanceId == instanceId && std::equal(frame.bssid.begin(), frame.bssid.end(), bssid);
     };
     auto& pending = netPending[instanceId];
     pending.erase(std::remove_if(pending.begin(), pending.end(), matches), pending.end());
-    netEvents.erase(std::remove_if(netEvents.begin(), netEvents.end(), matches), netEvents.end());
+    if (clearLog) netEvents.erase(std::remove_if(netEvents.begin(), netEvents.end(), matches), netEvents.end());
     netOutgoing.erase(std::remove_if(netOutgoing.begin(), netOutgoing.end(), matches), netOutgoing.end());
 }
 int WebNetSetEnabled(int instanceId, bool enabled) {

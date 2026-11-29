@@ -47,6 +47,14 @@ function withBytes(bytes, run) {
   try { wasm.HEAPU8.set(bytes, pointer); return run(pointer); }
   finally { call('free', pointer); }
 }
+function loadStateWithProxyTransport(id, bssids, load) {
+  if (!bssids?.length) return load();
+  const result = withBytes(Uint8Array.from(bssids.flat()), pointer => load(pointer, bssids.length));
+  if (result >= 0 && pendingWifiTxBatch !== null) {
+    postMessage({ type: 'proxy-state-loaded', instanceId: id, bssids, wifiToken: pendingWifiTxBatch });
+  }
+  return result;
+}
 // melonDS software renderer supplies BGRA pixels; ImageData expects RGBA.
 function rgba(bytes) {
   for (let i = 0; i < bytes.length; i += 4) {
@@ -299,7 +307,8 @@ function execute(name, args) {
           }
         }
         return withBytes(bytes, pointer => {
-          const result = call('web_state_import', id, slot, pointer, bytes.length);
+          const result = loadStateWithProxyTransport(id, args.proxyBssids, (...transport) =>
+            call('web_state_import', id, slot, pointer, bytes.length, ...transport));
           const messages = { '-20': 'DeSmuMEステートの項目・サイズが一致しません', '-21': 'ステートとROMが一致しません',
             '-22': 'このDeSmuMEステートには処理途中の周辺機器があります', '-23': '未対応のDeSmuME内部形式です', '-24': 'DeSmuMEの描画データを読み込めません' };
           if (result < 0) throw Error(messages[result] || `loadState failed (${result})`);
@@ -311,7 +320,8 @@ function execute(name, args) {
         });
         })();
       }
-      const result = success(call('web_load_state', id, slot), name);
+      const result = success(loadStateWithProxyTransport(id, args.proxyBssids, (...transport) =>
+        call('web_load_state', id, slot, ...transport)), name);
       if (configuredAccessPoints.has(id)) success(call('web_prepare_virtual_ap', id), name);
       lastFrames.set(id, -1); masks[id] = call('web_key_mask_get', id); return result;
     }

@@ -18,7 +18,7 @@ int WebNetEnqueue(int instanceId, const u8* data, int length, const u8* bssid = 
 int WebNetDrain(WebNetFrame* out, int capacity, u32* dropped);
 int WebNetDrainOutgoing(WebNetFrame* out, int capacity);
 void WebNetClear(int instanceId);
-void WebNetClearAccessPoint(int instanceId, const u8* bssid);
+void WebNetClearAccessPoint(int instanceId, const u8* bssid, bool clearLog = true);
 int WebNetSetEnabled(int instanceId, bool enabled);
 int WebNetGetEnabled(int instanceId);
 void WebNetDoTransportState(Savestate* state);

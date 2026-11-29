@@ -11,6 +11,7 @@ export function createWasmBackend() {
   let serial = 0;
   let settled = false;
   let fatalError = null;
+  let activeWifiBatch;
   let readyResolve, readyReject;
   const ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
   worker.onmessage = ({ data }) => {
@@ -25,11 +26,20 @@ export function createWasmBackend() {
     // Wi-Fi TX can arrive far faster than application handlers can process it.
     // Dispatch a bounded native batch, yield to rendering, then acknowledge only
     // after the scripted AP has finished consuming every frame.
+    if (data.type === 'proxy-state-loaded') {
+      if (activeWifiBatch?.token === data.wifiToken) {
+        for (const mac of data.bssids) activeWifiBatch.discard.add(`${data.instanceId}:${mac.join(':')}`);
+      }
+      return;
+    }
     if (data.type === 'wifi-tx-batch') {
+      const batch = { token: data.wifiToken, discard: new Set() };
+      activeWifiBatch = batch;
       const processBatch = async () => {
         const completions = [];
         let dispatched = 0;
         for (const event of data.events) {
+          if (batch.discard.size && batch.discard.has(`${event.instanceId}:${event.bssid.join(':')}`)) continue;
           for (const listener of listeners) {
             try {
               const completion = listener(event);
@@ -45,7 +55,10 @@ export function createWasmBackend() {
         await Promise.allSettled(completions);
       };
       void processBatch().catch(error => console.error('Wi-Fi TX batch processing failed', error))
-        .finally(() => worker.postMessage({ type: 'wifi-tx-consumed', wifiToken: data.wifiToken }));
+        .finally(() => {
+          if (activeWifiBatch === batch) activeWifiBatch = null;
+          worker.postMessage({ type: 'wifi-tx-consumed', wifiToken: data.wifiToken });
+        });
       return;
     }
     if (data.type === 'events') {

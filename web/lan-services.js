@@ -292,6 +292,7 @@ export function createLanService({ address = '10.0.0.1', clientAddress = '10.0.0
     return udpFrame({ sourceMac: serverMac, targetMac, sourceIp: ip, targetIp,
       sourcePort, targetPort, payload: data, ipId: nextId++ & 0xffff, fragmentBytes: packetFragmentBytes });
   };
-  onFrame.close = () => { bindings.clear(); neighbors.clear(); fragments.clear(); };
+  onFrame.clearTransport = () => { neighbors.clear(); fragments.clear(); nextId = 1; };
+  onFrame.close = () => { bindings.clear(); onFrame.clearTransport(); };
   return onFrame;
 }

@@ -1,6 +1,5 @@
-// v2 forwards UDP replies without the v1 receipt frame.
-const protocol = 'melonds-ap-v2';
-const OPEN_UDP = 1, OPEN_TCP = 2, DATA = 3, CLOSE = 4, FIN = 5, FAILED = 6, WINDOW = 7;
+const protocol = 'melonds-ap-v3';
+const OPEN_UDP = 1, OPEN_TCP = 2, DATA = 3, CLOSE = 4, FIN = 5, FAILED = 6, WINDOW = 7, RESET = 8;
 const HEADER_BYTES = 5;
 
 export async function connectApWebSocket(value) {
@@ -14,6 +13,7 @@ export async function connectApWebSocket(value) {
   const udp = new Map();
   const tcp = new Map();
   let nextId = 1;
+  let reset;
 
   function send(kind, id, bytes = new Uint8Array()) {
     if (socket.readyState !== WebSocket.OPEN) throw Error('AP proxy WebSocket is closed');
@@ -26,7 +26,7 @@ export async function connectApWebSocket(value) {
 
   async function sendData(flow, bytes) {
     send(DATA, flow.id, bytes);
-    while (socket.readyState === WebSocket.OPEN && socket.bufferedAmount > 65536) {
+    while (flows.get(flow.id) === flow && socket.readyState === WebSocket.OPEN && socket.bufferedAmount > 65536) {
       await new Promise(resolve => setTimeout(resolve, 4));
     }
   }
@@ -72,6 +72,11 @@ export async function connectApWebSocket(value) {
       return;
     }
     const id = new DataView(bytes.buffer).getUint32(1);
+    if (kind === RESET && id === 0 && bytes.length === HEADER_BYTES) {
+      reset?.finish();
+      return;
+    }
+    if (reset) return;
     const flow = flows.get(id);
     if (!flow) return;
     const payload = bytes.subarray(HEADER_BYTES);
@@ -93,6 +98,7 @@ export async function connectApWebSocket(value) {
     }
   });
   socket.addEventListener('close', () => {
+    reset?.finish(Error('AP proxy WebSocket closed during reset'));
     for (const flow of tcp.values()) failFlow(flow, false);
     flows.clear();
     udp.clear();
@@ -119,6 +125,31 @@ export async function connectApWebSocket(value) {
 
   const tcpKey = peer => `${peer.address}:${peer.port}>${peer.localAddress}:${peer.localPort}`;
   return {
+    reset() {
+      if (reset) return reset.promise;
+      flows.clear();
+      tcp.clear();
+      udp.clear();
+      if (socket.readyState !== WebSocket.OPEN) return Promise.resolve();
+      let finish;
+      const promise = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => finish(Error('AP proxy reset timed out')), 10000);
+        finish = error => {
+          clearTimeout(timer);
+          reset = null;
+          if (error) {
+            socket.close();
+            reject(error);
+          } else {
+            nextId = 1;
+            resolve();
+          }
+        };
+      });
+      reset = { finish, promise };
+      try { send(RESET, 0); } catch (error) { finish(error); }
+      return promise;
+    },
     sendUdp(packet, deliver) {
       if (socket.readyState !== WebSocket.OPEN) return;
       const key = `${packet.address}:${packet.port}>${packet.destinationAddress}:${packet.localPort}`;

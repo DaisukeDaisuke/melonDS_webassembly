@@ -880,7 +880,12 @@ EMSCRIPTEN_KEEPALIVE int web_save_state(int id, int slot) {
     std::lock_guard<std::mutex> guard(inst->coreMutex);
     return saveStateLocked(inst, slot);
 }
-EMSCRIPTEN_KEEPALIVE int web_load_state(int id, int slot) {
+static void clearProxyTransport(int id, const melonDS::u8* bssids, int count) {
+    if (!bssids || count < 1 || count > 7) return;
+    for (int index = 0; index < count; ++index)
+        melonDS::Platform::WebNetClearAccessPoint(id, bssids + 6 * index, false);
+}
+EMSCRIPTEN_KEEPALIVE int web_load_state(int id, int slot, const melonDS::u8* bssids = nullptr, int count = 0) {
     auto* inst = get(id); if (!inst || slot < 0 || slot >= 10) return -1;
     {
         std::lock_guard<std::mutex> guard(inst->coreMutex);
@@ -889,7 +894,9 @@ EMSCRIPTEN_KEEPALIVE int web_load_state(int id, int slot) {
     const bool stopped = abortSuspendedFrame(inst);
     std::lock_guard<std::mutex> guard(inst->coreMutex);
     if (stopped) inst->nds->Start();
-    return loadStateLocked(inst, slot);
+    const int result = loadStateLocked(inst, slot);
+    if (result == 0) clearProxyTransport(id, bssids, count);
+    return result;
 }
 EMSCRIPTEN_KEEPALIVE int web_state_size(int id, int slot) {
     auto* inst = get(id); if (!inst || slot < 0 || slot >= 10) return -1;
@@ -904,7 +911,8 @@ EMSCRIPTEN_KEEPALIVE int web_state_export(int id, int slot, melonDS::u8* dest, i
     std::memcpy(dest, bytes.data(), bytes.size());
     return bytes.size();
 }
-EMSCRIPTEN_KEEPALIVE int web_state_import(int id, int slot, const melonDS::u8* data, int length) {
+EMSCRIPTEN_KEEPALIVE int web_state_import(int id, int slot, const melonDS::u8* data, int length,
+                                        const melonDS::u8* bssids = nullptr, int count = 0) {
     auto* inst = get(id);
     if (!inst || slot < 0 || slot >= 10 || !data || length < 8 || length > 64 * 1024 * 1024) return -1;
     const bool stopped = abortSuspendedFrame(inst);
@@ -925,6 +933,7 @@ EMSCRIPTEN_KEEPALIVE int web_state_import(int id, int slot, const melonDS::u8* d
             result = saveStateLocked(inst, slot) < 0 ? -2 : 0;
             if (result == 0) { inst->stateBiosDifferences = differences; inst->stateBiosHLE = hle; }
         }
+        if (result == 0) clearProxyTransport(id, bssids, count);
         if (result < 0) {
             melonDS::Savestate restore(rollback.Buffer(), rollback.Length(), false);
             inst->nds->DoSavestate(&restore);
@@ -936,6 +945,7 @@ EMSCRIPTEN_KEEPALIVE int web_state_import(int id, int slot, const melonDS::u8* d
     auto previous = std::move(inst->states[slot]);
     inst->states[slot].assign(data, data + length);
     const int result = loadStateLocked(inst, slot);
+    if (result == 0) clearProxyTransport(id, bssids, count);
     if (result == 0) { inst->stateBiosDifferences = -1; inst->stateBiosHLE = false; }
     if (result < 0) inst->states[slot] = std::move(previous);
     return result;

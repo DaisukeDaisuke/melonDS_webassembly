@@ -350,6 +350,9 @@ export function createTcpService({ address, mac, onRequest, createSecureSession,
     for (const connection of connections.values()) notifyClose(connection, 'closed');
     connections.clear(); listeners.clear(); clearInterval(retransmitTimer); retransmitTimer = null;
   };
+  onFrame.clearTransport = () => {
+    connections.clear(); clearInterval(retransmitTimer); retransmitTimer = null;
+  };
   onFrame.suspend = () => { if (frozenAt === null) frozenAt = Date.now(); };
   onFrame.settle = () => Promise.all([...emissions]);
   onFrame.resume = () => {

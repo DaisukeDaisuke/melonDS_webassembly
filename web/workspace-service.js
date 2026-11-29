@@ -55,32 +55,34 @@ export function createWorkspaceService({ api, backend, network, readUI, restoreU
         if (record.data?.slots?.length !== 10 || !record.data.system) throw Error('Missing .mel state');
       }
       await beforeRestore?.();
-      await pauseAll();
-      try {
-        network.restore([]);
-        for (const instanceId of await api.listInstances()) await api.destroyInstance({ instanceId });
-        for (const record of saved.instances) {
-          const instanceId = record.instanceId;
-          await api.createInstance({ instanceId });
-          for (const [kind, data] of Object.entries(record.data.system)) await api.loadSystemFile({ instanceId, kind, file: new Blob([data]), preserveMac: true });
-          if (record.loaded) {
-            await api.loadRom({ instanceId, file: saved.roms[record.rom] });
-            await api.pause({ instanceId });
+      return network.withProxyReset(undefined, async () => {
+        await pauseAll();
+        try {
+          network.restore([]);
+          for (const instanceId of await api.listInstances()) await api.destroyInstance({ instanceId });
+          for (const record of saved.instances) {
+            const instanceId = record.instanceId;
+            await api.createInstance({ instanceId });
+            for (const [kind, data] of Object.entries(record.data.system)) await api.loadSystemFile({ instanceId, kind, file: new Blob([data]), preserveMac: true });
+            if (record.loaded) {
+              await api.loadRom({ instanceId, file: saved.roms[record.rom] });
+              await api.pause({ instanceId });
+            }
+            await backend.execute('workspaceRestore', { instanceId, data: record.data });
           }
-          await backend.execute('workspaceRestore', { instanceId, data: record.data });
+          await network.files.restore(saved.files);
+          await backend.execute('workspaceTransport', { data: saved.transport });
+          await backend.execute('workspacePackets', { data: saved.packetControl });
+          network.restore(saved.network);
+          await restoreUI(saved.ui, saved.scripts || []);
+          await resume(saved.instances);
+          return { instances: saved.instances.map(record => record.instanceId), scripts: saved.scripts?.length || 0 };
+        } catch (error) {
+          // Do not run a partially restored workspace after an import error.
+          await Promise.all((await api.listInstances()).map(instanceId => api.pause({ instanceId })));
+          await backend.execute('workspacePacketResume'); network.resume(); throw error;
         }
-        await network.files.restore(saved.files);
-        await backend.execute('workspaceTransport', { data: saved.transport });
-        await backend.execute('workspacePackets', { data: saved.packetControl });
-        network.restore(saved.network);
-        await restoreUI(saved.ui, saved.scripts || []);
-        await resume(saved.instances);
-        return { instances: saved.instances.map(record => record.instanceId), scripts: saved.scripts?.length || 0 };
-      } catch (error) {
-        // Do not run a partially restored workspace after an import error.
-        await Promise.all((await api.listInstances()).map(instanceId => api.pause({ instanceId })));
-        await backend.execute('workspacePacketResume'); network.resume(); throw error;
-      }
+      });
     })
   });
 }

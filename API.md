@@ -292,6 +292,8 @@ DSを `ProxyAP` に接続すると、APに届いたDSのIPv4 UDP/TCPが転送さ
 
 UDPデータグラムとTCPストリームのペイロードはバイト列のまま転送される。Pythonの転送ログにはUDP/TCP、送信元と宛先のIP・ポート、転送したバイト数が出る。DHCPはAP内で処理し、明示的な `udp` / `tcp` ハンドラがあるポートでは通常どおりそのハンドラを使う。宛先を名前で指定する場合、DSのDNS問い合わせも転送先のUDP/TCPポート53へ届く。 `ap.close()` でWebSocketと関連するOSソケットを閉じる。
 
+ステート読み込みでは、対象インスタンスの各プロキシAPがWebSocketに `RESET` を送り、Pythonが全ソケットを閉じてUDP受信スレッドを終了した後、同じWebSocket上の応答を待つ。以後は新しい通信からソケットを開く。全体保存 `.mel` の読み込みでは、置き換えるワークスペースの全プロキシAPで同じリセットを行ってからAPを閉じる。WebSocketのサブプロトコルは `melonds-ap-v3` なので、ブラウザーとPythonサーバーを同じ版に更新する。
+
 ## 8. 全体保存 .mel
 
 `await melondsWorkspace.export()` → Blob。

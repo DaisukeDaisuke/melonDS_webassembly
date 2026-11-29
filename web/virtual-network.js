@@ -89,7 +89,7 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
         for (;;) {
           if (isCurrent && !isCurrent()) return;
           try {
-            result = await api.injectNetworkFrame({ instanceId: id, data: frame, bssid });
+            result = await api.injectNetworkFrame({ instanceId: id, data: frame, bssid }, isCurrent);
             break;
           } catch (error) {
             // -2 is the native RX queue-full signal. Do not drop a fragment.
@@ -134,9 +134,14 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
       const mac = apBssid(bssid, slot);
       const macKey = mac.join(':');
       if (points.has(macKey)) throw Error('An access point already uses that BSSID');
+      let generation = 0;
+      let stateLoads = 0;
+      const currentTraffic = epoch => isCurrent() && !stateLoads && generation === epoch;
       const emitFrame = data => {
         if (!isCurrent()) throw Error('The virtual access point is closed');
-        return sendFrames(id, data, mac, proxied ? isCurrent : undefined);
+        const epoch = generation;
+        const guard = proxied ? () => currentTraffic(epoch) : undefined;
+        return sendFrames(id, data, mac, guard);
       };
       const proxy = proxied ? await connectApWebSocket(proxyUrl) : null;
       if (proxy && closed) {
@@ -145,9 +150,10 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
       }
       let paused, unpause;
       const lan = createLanService({ ...config, mac }, proxy ? { udpFallback(packet, reply) {
+        const epoch = generation;
         return proxy.sendUdp(packet, async (data, port) => {
-          while (paused) await paused;
-          if (isCurrent()) await emitFrame(reply(data, port));
+          while (paused && currentTraffic(epoch)) await paused;
+          if (currentTraffic(epoch)) await emitFrame(reply(data, port));
         });
       } } : undefined);
       for (const [port, handler] of udpHandlers) lan.bindUdp(port, async packet => opaquePayload(await handler(packet)));
@@ -165,6 +171,21 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
         point.resume = () => { stream.resume(); release(); };
         const closePoint = point.close;
         point.close = () => { closePoint(); release(); };
+        point.bssid = mac;
+        point.isTrafficCurrent = () => {
+          const epoch = generation;
+          return () => currentTraffic(epoch);
+        };
+        point.resetProxy = () => {
+          generation++;
+          stateLoads++;
+          release();
+          if (suspended) point.suspend();
+          lan.clearTransport();
+          stream.clearTransport();
+          return proxy.reset();
+        };
+        point.endStateLoad = () => { stateLoads--; };
       }
       const isCurrent = () => accessPoints.get(id) === points && points.get(macKey) === point;
       try {
@@ -274,7 +295,9 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
     const point = accessPoints.get(id)?.get(mac);
     const server = point?.onFrame || servers.get(id);
     if (!server) return;
-    const isCurrent = () => point ? accessPoints.get(id)?.get(mac) === point : servers.get(id) === server;
+    const isCurrent = point?.isTrafficCurrent?.() ||
+      (() => point ? accessPoints.get(id)?.get(mac) === point : servers.get(id) === server);
+    if (!isCurrent()) return;
     const emitFrame = point?.emitFrame || (data => sendFrames(id, data));
     const work = (pending.get(id) || Promise.resolve()).catch(() => {}).then(async () => {
       if (!isCurrent()) return null;
@@ -308,6 +331,20 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
     register,
     registerNetwork,
     createAccessPoint,
+    async withProxyReset(id, load) {
+      const points = id === undefined ? [...accessPoints.values()].flatMap(points => [...points.values()])
+        : [...(accessPoints.get(id)?.values() || [])];
+      const proxies = points.filter(point => point.proxied);
+      if (!proxies.length) return load();
+      try {
+        const resets = await Promise.allSettled(proxies.map(point => point.resetProxy()));
+        const failure = resets.find(reset => reset.status === 'rejected');
+        if (failure) throw failure.reason;
+        return await load(proxies.map(point => point.bssid));
+      } finally {
+        for (const point of proxies) point.endStateLoad();
+      }
+    },
     registerLan({ instanceId: id, ...options }) {
       const onFrame = createLanService(options);
       onFrame.snapshot = () => ({ type: 'lan', options: { ...options, instanceId: id } });
