@@ -8,7 +8,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const esbuild = createRequire(join(root, 'web/sandbox/upstream/package.json'))('esbuild');
 const out = join(root, 'public');
 const dist = join(root, 'web/dist');
-const runtimeCacheVersion = '2';
+const runtimeCacheVersion = '3';
 await mkdir(out, { recursive: true });
 await esbuild.build({
   entryPoints: [join(root, 'web/entry.js')], outfile: join(out, 'main.js'),
@@ -42,11 +42,12 @@ const html = await readFile(join(root, 'web/index.html'), 'utf8');
 const css = await readFile(join(root, 'web/style.css'), 'utf8') + '\n' + await readFile(join(root, 'web/debugger.css'), 'utf8');
 const loader = await readFile(join(root, 'web/loader.js'), 'utf8');
 // Bump runtimeCacheVersion to invalidate all published runtime asset URLs.
-const buildId = createHash('sha256').update(runtimeCacheVersion).update('\0')
+const buildHash = createHash('sha256').update(runtimeCacheVersion).update('\0')
   .update(await readFile(join(out, 'main.js')))
   .update(await readFile(join(dist, 'melonds.js')))
   .update(await readFile(join(dist, 'melonds.wasm')))
   .update(loader).update(html).update(css).digest('hex').slice(0, 20);
+const buildId = BigInt('0x' + buildHash).toString(10);
 await writeFile(join(out, 'index.html'), html.replace('<link rel="stylesheet" href="./style.css">', `<style>${css}</style>`)
   .replace('src="./loader.js"', `src="./loader.js?v=${buildId}"`));
 await writeFile(join(out, 'loader.js'), loader.replaceAll('__MELONDS_BUILD_ID__', buildId));

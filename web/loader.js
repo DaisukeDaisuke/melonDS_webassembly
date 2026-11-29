@@ -8,14 +8,12 @@ if (typeof window === 'undefined') {
   function request(request) {
     const url = new URL(request.url);
     const reusable = request.method === 'GET' && url.origin === self.location.origin
-      && url.searchParams.get('v') === buildId
-      && /\/(main\.js|melonds\.js|melonds\.worker\.js|melonds\.wasm)$/.test(url.pathname);
+      && /\/(main\.js|melonds\.js|melonds\.wasm)$/.test(url.pathname);
     if (!reusable) return fetch(request);
     if (request.cache === 'reload' || request.cache === 'no-store') runtime.delete(url.href);
     if (!runtime.has(url.href)) {
       if (runtime.size >= 4) runtime.delete(runtime.keys().next().value);
-      const cache = request.cache === 'no-store' ? 'no-store' : 'reload';
-      const pending = fetch(request, { cache }).then(async response => {
+      const pending = fetch(request).then(async response => {
         if (!response.ok) { runtime.delete(url.href); return response; }
         return new Response(await response.arrayBuffer(), { status: response.status,
           statusText: response.statusText, headers: response.headers });
