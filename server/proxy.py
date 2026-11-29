@@ -11,15 +11,17 @@ import ipaddress
 import os
 import re
 import secrets
+import select
 import socket
 import struct
 import sys
+from threading import Event, Thread
 
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 
-PROTOCOL = "melonds-ap-v1"
+PROTOCOL = "melonds-ap-v2"
 OPEN_UDP, OPEN_TCP, DATA, CLOSE, FIN, FAILED, WINDOW = range(1, 8)
 HEADER = struct.Struct("!BI")
 PORT = struct.Struct("!H")
@@ -55,6 +57,22 @@ async def udp_flow(target, port, broadcast, flow, send):
         sock.setblocking(False)
         sock.bind((source_ip, 0))
         local = sock.getsockname()
+        received = asyncio.Queue()
+        stopped = Event()
+
+        def receive():
+            try:
+                while not stopped.is_set():
+                    # The timeout lets the receiver stop when its flow closes.
+                    if not select.select([sock], [], [], 0.1)[0]:
+                        continue
+                    try:
+                        datagram = sock.recvfrom(MAX_DATAGRAM)
+                    except BlockingIOError:
+                        continue
+                    loop.call_soon_threadsafe(received.put_nowait, datagram)
+            except OSError as error:
+                loop.call_soon_threadsafe(received.put_nowait, error)
 
         async def write():
             while True:
@@ -64,16 +82,24 @@ async def udp_flow(target, port, broadcast, flow, send):
 
         async def read():
             while True:
-                data, peer = await loop.sock_recvfrom(sock, MAX_DATAGRAM)
-                flow.window_updated.clear()
+                datagram = await received.get()
+                if isinstance(datagram, OSError):
+                    raise datagram
+                data, peer = datagram
                 if not await send(DATA, PORT.pack(peer[1]) + data):
                     return
                 log_transfer("UDP", peer, local, len(data))
-                # The next datagram stays in the OS receive buffer until the
-                # emulator has accepted this one, including during a pause.
-                await flow.window_updated.wait()
 
-        await run_pumps(read(), write())
+        receiver = Thread(target=receive, name=f"udp-{local[1]}")
+        try:
+            receiver.start()
+        except RuntimeError as error:
+            raise OSError("Could not start the UDP receiver") from error
+        try:
+            await run_pumps(read(), write())
+        finally:
+            stopped.set()
+            await asyncio.to_thread(receiver.join)
 
 
 async def run_pumps(read, write):
@@ -184,15 +210,14 @@ async def bridge(websocket, target):
             elif kind == WINDOW and flow_id:
                 if not flow:
                     continue
-                if flow.kind == OPEN_TCP and len(payload) == CREDIT.size:
-                    credit, = CREDIT.unpack(payload)
-                    if not 0 < credit <= TCP_WINDOW - flow.credit:
-                        await fail_flow(flow_id)
-                        continue
-                    flow.credit += credit
-                elif flow.kind != OPEN_UDP or payload:
+                if flow.kind != OPEN_TCP or len(payload) != CREDIT.size:
                     await fail_flow(flow_id)
                     continue
+                credit, = CREDIT.unpack(payload)
+                if not 0 < credit <= TCP_WINDOW - flow.credit:
+                    await fail_flow(flow_id)
+                    continue
+                flow.credit += credit
                 flow.window_updated.set()
             elif flow_id and (kind == DATA or (kind == FIN and not payload)):
                 if not flow:

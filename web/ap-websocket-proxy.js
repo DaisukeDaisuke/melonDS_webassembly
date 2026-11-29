@@ -1,4 +1,4 @@
-const protocol = 'melonds-ap-v1';
+const protocol = 'melonds-ap-v2';
 const OPEN_UDP = 1, OPEN_TCP = 2, DATA = 3, CLOSE = 4, FIN = 5, FAILED = 6, WINDOW = 7;
 const HEADER_BYTES = 5;
 
@@ -86,7 +86,7 @@ export async function connectApWebSocket(value) {
     } else if (!isTcp && kind === DATA && payload.length >= 2 && payload.length <= 65509) {
       const port = (payload[0] << 8) | payload[1];
       Promise.resolve().then(() => flow.deliver(payload.subarray(2), port))
-        .then(() => sendControl(WINDOW, flow)).catch(() => failFlow(flow));
+        .catch(() => failFlow(flow));
     } else {
       failFlow(flow);
     }

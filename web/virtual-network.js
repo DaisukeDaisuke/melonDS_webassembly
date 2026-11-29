@@ -5,6 +5,7 @@ import { createDq9WfcHandler, httpBytes } from './dq9-wfc.js';
 import { createSsl3Server } from './dq9/ssl3.js';
 import { createFileStore, dlcPath } from './file-store.js';
 import { connectApWebSocket } from './ap-websocket-proxy.js';
+import { apSecurity } from './ap-profile.js';
 
 function handlersByPort(handlers, getHandler) {
   if (!handlers || typeof handlers !== 'object' || Array.isArray(handlers)) throw new TypeError('Expected a port-to-handler object');
@@ -110,8 +111,9 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
     operation.then(done, done);
     return operation;
   }
-  async function createAccessPoint({ instanceId: id, ssid, security = 'open', key = '', channel = 6, bssid,
-    network = {}, udp = {}, tcp = {}, proxy: proxyUrl } = {}) {
+  async function createAccessPoint(options = {}) {
+    const { instanceId: id, ssid, security = 'open', key = '', channel = 6, bssid,
+      network = {}, udp = {}, tcp = {}, proxy: proxyUrl } = options;
     instanceId(id);
     if (!Number.isInteger(channel) || channel < 1 || channel > 14) throw new RangeError('Channel must be 1..14');
     const config = networkOptions(network);
@@ -120,7 +122,9 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
     if (config.dhcp && udpHandlers.has(67)) throw new RangeError('UDP port 67 is reserved by this AP’s DHCP server');
     const proxied = proxyUrl !== undefined;
     if (proxied && typeof proxyUrl !== 'string') throw new TypeError('AP proxy must be a WebSocket URL');
-    if (proxied) { security = 'open'; key = ''; }
+    if (proxied && (apSecurity(security) !== 0 || 'key' in Object(options))) {
+      throw new TypeError('AP proxy supports only open security. Omit the key option.');
+    }
     const operation = mutateAccessPoints(id, async () => {
       if (proxied && closed) throw Error('The virtual network is closed');
       const points = accessPoints.get(id) || new Map();
