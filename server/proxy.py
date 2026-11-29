@@ -11,7 +11,7 @@ import ipaddress
 import os
 import re
 import secrets
-import select
+import selectors
 import socket
 import struct
 import sys
@@ -62,15 +62,17 @@ async def udp_flow(target, port, broadcast, flow, send):
 
         def receive():
             try:
-                while not stopped.is_set():
-                    # The timeout lets the receiver stop when its flow closes.
-                    if not select.select([sock], [], [], 0.1)[0]:
-                        continue
-                    try:
-                        datagram = sock.recvfrom(MAX_DATAGRAM)
-                    except BlockingIOError:
-                        continue
-                    loop.call_soon_threadsafe(received.put_nowait, datagram)
+                with selectors.DefaultSelector() as ready:
+                    ready.register(sock, selectors.EVENT_READ)
+                    while not stopped.is_set():
+                        # The timeout lets the receiver stop when its flow closes.
+                        if not ready.select(0.1):
+                            continue
+                        try:
+                            datagram = sock.recvfrom(MAX_DATAGRAM)
+                        except BlockingIOError:
+                            continue
+                        loop.call_soon_threadsafe(received.put_nowait, datagram)
             except OSError as error:
                 loop.call_soon_threadsafe(received.put_nowait, error)
 

@@ -1,3 +1,4 @@
+// v2 forwards UDP replies without the v1 receipt frame.
 const protocol = 'melonds-ap-v2';
 const OPEN_UDP = 1, OPEN_TCP = 2, DATA = 3, CLOSE = 4, FIN = 5, FAILED = 6, WINDOW = 7;
 const HEADER_BYTES = 5;
