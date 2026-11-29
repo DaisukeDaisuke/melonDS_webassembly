@@ -72,13 +72,34 @@ bool workspaceLock(std::vector<std::unique_lock<std::mutex>>& locks) {
     for (const auto& owner : instances) if (owner) locks.emplace_back(owner->coreMutex);
     return true;
 }
+int saveWorkspaceCheckpoint(Instance* inst, int slot) {
+    std::unique_lock<std::mutex> core(inst->coreMutex);
+    std::unique_lock<std::mutex> debug(inst->debugMutex);
+    if (!inst->debugSuspended) {
+        debug.unlock();
+        return saveStateLocked(inst, slot);
+    }
+    if (!inst->nds->CartInserted()) return -1;
+
+    // Workspace restore expects a frame boundary shared by the core and its
+    // transport state. Finish the suspended frame before serializing them.
+    inst->checkpointSlot = slot;
+    inst->checkpointMode = true;
+    inst->checkpointResult = -3;
+    inst->checkpointRequested = true;
+    inst->paused = false;
+    inst->debugWake.notify_all();
+    core.unlock();
+    inst->debugWake.wait(debug, [inst] { return !inst->checkpointRequested || !inst->alive.load(); });
+    return inst->checkpointResult;
+}
 }
 extern "C" {
 EMSCRIPTEN_KEEPALIVE int web_workspace_state_capture(int id) {
     auto* inst = get(id); if (!inst || !inst->paused.load()) return -1;
     std::vector<melonDS::u8> prior;
     { std::lock_guard<std::mutex> lock(inst->coreMutex); prior.swap(inst->states[0]); }
-    const int result = web_save_state(id, 0);
+    const int result = saveWorkspaceCheckpoint(inst, 0);
     { std::lock_guard<std::mutex> lock(inst->coreMutex);
       workspaceCore = std::move(inst->states[0]); inst->states[0] = std::move(prior); }
     return result < 0 ? result : static_cast<int>(workspaceCore.size());
