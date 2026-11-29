@@ -11,3 +11,5 @@
 /web/sandbox/upstream/node_modules/
 /web/dq9/certs
 /webassembly/public
+/server/.venv/
+/server/__pycache__/

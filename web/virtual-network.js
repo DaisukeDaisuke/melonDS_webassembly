@@ -4,6 +4,7 @@ import { createTcpService } from './tcp-service.js';
 import { createDq9WfcHandler, httpBytes } from './dq9-wfc.js';
 import { createSsl3Server } from './dq9/ssl3.js';
 import { createFileStore, dlcPath } from './file-store.js';
+import { connectApWebSocket } from './ap-websocket-proxy.js';
 
 function handlersByPort(handlers, getHandler) {
   if (!handlers || typeof handlers !== 'object' || Array.isArray(handlers)) throw new TypeError('Expected a port-to-handler object');
@@ -70,25 +71,28 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
   const servers = new Map();
   const accessPoints = new Map();
   const apMutations = new Map();
+  const proxyCreations = new Map();
   const pending = new Map();
   const dispatchCounts = new Map();
   let suspended = false;
+  let closed = false;
   const yieldToBrowser = () => new Promise(resolve => setTimeout(resolve, 0));
   const diagnostic = (id, protocol, summary, detail = '', direction = 'TX') => onEvent({ type: 'wifi-log', instanceId: id, direction, timestamp: new Date().toLocaleTimeString(), packetType: protocol, logical: true, length: 0, decoded: { source: direction === 'TX' ? `#${id}` : 'WFC', destination: direction === 'TX' ? 'WFC' : `#${id}`, protocol, summary, detail } });
   const files = createFileStore();
   const outgoing = new Map();
-  function sendFrames(id, data, bssid) {
+  function sendFrames(id, data, bssid, isCurrent) {
     const work = (outgoing.get(id) || Promise.resolve()).catch(() => {}).then(async () => {
       let result;
       for (const frame of Array.isArray(data) ? data : [data]) {
         const deadline = Date.now() + 30000;
         for (;;) {
+          if (isCurrent && !isCurrent()) return;
           try {
             result = await api.injectNetworkFrame({ instanceId: id, data: frame, bssid });
             break;
           } catch (error) {
             // -2 is the native RX queue-full signal. Do not drop a fragment.
-            if (!/native operation failed \(-2\)/.test(String(error?.message)) || Date.now() >= deadline) throw error;
+            if (!/native operation failed \(-2\)/.test(String(error?.message)) || (!isCurrent && Date.now() >= deadline)) throw error;
             await new Promise(resolve => setTimeout(resolve, 4));
           }
         }
@@ -107,14 +111,18 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
     return operation;
   }
   async function createAccessPoint({ instanceId: id, ssid, security = 'open', key = '', channel = 6, bssid,
-    network = {}, udp = {}, tcp = {} } = {}) {
+    network = {}, udp = {}, tcp = {}, proxy: proxyUrl } = {}) {
     instanceId(id);
     if (!Number.isInteger(channel) || channel < 1 || channel > 14) throw new RangeError('Channel must be 1..14');
     const config = networkOptions(network);
     const udpHandlers = handlersByPort(udp, handler => typeof handler === 'function' ? handler : handler?.handlePacket);
     const tcpListeners = handlersByPort(tcp, listener => typeof listener === 'function' ? listener : listener?.onData ?? listener?.handlePacket);
     if (config.dhcp && udpHandlers.has(67)) throw new RangeError('UDP port 67 is reserved by this AP’s DHCP server');
-    return mutateAccessPoints(id, async () => {
+    const proxied = proxyUrl !== undefined;
+    if (proxied && typeof proxyUrl !== 'string') throw new TypeError('AP proxy must be a WebSocket URL');
+    if (proxied) { security = 'open'; key = ''; }
+    const operation = mutateAccessPoints(id, async () => {
+      if (proxied && closed) throw Error('The virtual network is closed');
       const points = accessPoints.get(id) || new Map();
       const usedSlots = new Set([...points.values()].map(point => point.slot));
       const slot = [1, 2, 3, 4, 5, 6, 7].find(value => !usedSlots.has(value));
@@ -122,22 +130,45 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
       const mac = apBssid(bssid, slot);
       const macKey = mac.join(':');
       if (points.has(macKey)) throw Error('An access point already uses that BSSID');
-      const lan = createLanService({ ...config, mac });
-      for (const [port, handler] of udpHandlers) lan.bindUdp(port, async packet => opaquePayload(await handler(packet)));
       const emitFrame = data => {
         if (!isCurrent()) throw Error('The virtual access point is closed');
-        return sendFrames(id, data, mac);
+        return sendFrames(id, data, mac, proxied ? isCurrent : undefined);
       };
+      const proxy = proxied ? await connectApWebSocket(proxyUrl) : null;
+      if (proxy && closed) {
+        proxy.close();
+        throw Error('The virtual network is closed');
+      }
+      let paused, unpause;
+      const lan = createLanService({ ...config, mac }, proxy ? { udpFallback(packet, reply) {
+        return proxy.sendUdp(packet, async (data, port) => {
+          while (paused) await paused;
+          if (isCurrent()) await emitFrame(reply(data, port));
+        });
+      } } : undefined);
+      for (const [port, handler] of udpHandlers) lan.bindUdp(port, async packet => opaquePayload(await handler(packet)));
       const stream = createTcpService({ address: config.address, mac, emitFrame,
-        onDiagnostic: message => diagnostic(id, 'TCP', message, message) });
+        onDiagnostic: proxy ? undefined : message => diagnostic(id, 'TCP', message, message) }, proxy?.tcp);
       for (const [port, handler] of tcpListeners) stream.listen(port, { async onData(data, peer) {
         return opaqueTcpResponse(await handler(data, peer));
       } });
-      const point = { slot, onFrame: frame => lan(frame) || stream(frame), emitFrame,
-        close: () => { lan.close(); stream.close(); },
+      const point = { slot, proxied, onFrame: frame => lan(frame) || stream(frame), emitFrame,
+        close: () => { proxy?.close(); lan.close(); stream.close(); },
         suspend: stream.suspend, resume: stream.resume, settle: stream.settle };
+      if (proxy) {
+        const release = () => { paused = null; unpause?.(); unpause = null; };
+        point.suspend = () => { paused ??= new Promise(resolve => { unpause = resolve; }); stream.suspend(); };
+        point.resume = () => { stream.resume(); release(); };
+        const closePoint = point.close;
+        point.close = () => { closePoint(); release(); };
+      }
       const isCurrent = () => accessPoints.get(id) === points && points.get(macKey) === point;
-      await api.configureAccessPoint({ instanceId: id, slot, ssid, security, key, channel, bssid: mac });
+      try {
+        await api.configureAccessPoint({ instanceId: id, slot, ssid, security, key, channel, bssid: mac });
+      } catch (error) {
+        point.close();
+        throw error;
+      }
       points.set(macKey, point);
       accessPoints.set(id, points);
       if (suspended) point.suspend();
@@ -156,6 +187,12 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
           point.close();
         }) });
     });
+    if (proxied) {
+      proxyCreations.set(id, operation);
+      const done = () => { if (proxyCreations.get(id) === operation) proxyCreations.delete(id); };
+      operation.then(done, done);
+    }
+    return operation;
   }
   function services() {
     return [...servers.values(), ...[...accessPoints.values()].flatMap(points => [...points.values()])];
@@ -252,7 +289,12 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
         }
         await emitFrame(frame);
       }
-    }).catch(error => { diagnostic(event.instanceId, 'ERROR', error.message || String(error)); console.error('Virtual network server error', error); });
+    }).catch(error => {
+      if (!point?.proxied) {
+        diagnostic(event.instanceId, 'ERROR', error.message || String(error));
+        console.error('Virtual network server error', error);
+      }
+    });
     pending.set(id, work);
     work.finally(() => { if (pending.get(id) === work) pending.delete(id); }).catch(() => {});
     return work;
@@ -312,10 +354,12 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
       dispatchCounts.delete(id);
     },
     async close() {
+      closed = true;
       unsubscribe();
       for (const service of servers.values()) service.close?.();
       servers.clear();
-      await Promise.all([...accessPoints.keys()].map(id => mutateAccessPoints(id, async () => {
+      const ids = new Set([...accessPoints.keys(), ...proxyCreations.keys()]);
+      await Promise.all([...ids].map(id => mutateAccessPoints(id, async () => {
         const points = accessPoints.get(id);
         if (!points) return;
         for (const [mac, point] of points) {

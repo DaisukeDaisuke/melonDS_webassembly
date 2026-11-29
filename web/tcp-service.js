@@ -13,18 +13,20 @@ function checksum(bytes) {
 const ip = address => Uint8Array.from(address.split('.').map(Number));
 const equals = (a, b) => a.length === b.length && a.every((n, i) => n === b[i]);
 const text = new TextDecoder();
+const receiveWindow = 8192;
 
-export function createTcpService({ address, mac, onRequest, createSecureSession, emitFrame, onDiagnostic = () => {} }) {
+export function createTcpService({ address, mac, onRequest, createSecureSession, emitFrame, onDiagnostic = () => {} }, proxyListener = null) {
   const serverIp = ip(address);
   const serverMac = Uint8Array.from(mac);
   const connections = new Map();
   const listeners = new Map();
   function notifyClose(connection, reason) {
-    if (connection.raw) listeners.get(connection.port)?.onClose?.(peer(connection), reason);
+    if (connection.proxy) proxyListener.onClose(peer(connection), reason);
+    else if (connection.raw) listeners.get(connection.port)?.onClose?.(peer(connection), reason);
   }
   function peer(connection) {
     return Object.freeze({ address: Array.from(connection.clientIp).join('.'),
-      port: connection.clientPort, localAddress: address, localPort: connection.port });
+      port: connection.clientPort, localAddress: connection.targetIp?.join('.') ?? address, localPort: connection.port });
   }
   function enqueue(connection, result) {
     if (result == null) return;
@@ -39,11 +41,18 @@ export function createTcpService({ address, mac, onRequest, createSecureSession,
   let retransmitTimer;
   let frozenAt = null;
   const emissions = new Set();
+  function emit(frame) {
+    const delivery = Promise.resolve().then(() => emitFrame(frame));
+    emissions.add(delivery);
+    const done = () => emissions.delete(delivery);
+    delivery.then(done, done);
+    return delivery;
+  }
   function tick() {
     if (frozenAt !== null) return;
     const now = Date.now();
     for (const [key, connection] of connections) {
-      if (now - connection.lastSeen > 120000 || connection.inflight?.retries >= 8) {
+      if ((!connection.proxy && now - connection.lastSeen > 120000) || connection.inflight?.retries >= 8) {
         onDiagnostic(`Connection timeout ${key}`);
         notifyClose(connection, 'timeout');
         connections.delete(key);
@@ -52,7 +61,12 @@ export function createTcpService({ address, mac, onRequest, createSecureSession,
       if (connection.inflight && now - connection.inflight.sentAt > 500) {
         connection.inflight.sentAt = now;
         connection.inflight.retries++;
-        const emission = Promise.resolve(emitFrame(connection.inflight.frame)).catch(error => console.error('Virtual TCP retry failed', error));
+        const emission = Promise.resolve(emitFrame(connection.inflight.frame)).catch(error => {
+          if (connection.proxy && connections.get(key) === connection) {
+            connections.delete(key);
+            notifyClose(connection, 'error');
+          } else if (!connection.proxy) console.error('Virtual TCP retry failed', error);
+        });
         emissions.add(emission); emission.finally(() => emissions.delete(emission));
       }
     }
@@ -60,20 +74,21 @@ export function createTcpService({ address, mac, onRequest, createSecureSession,
   }
   const inFlight = (end, frame) => ({ end, frame, sentAt: Date.now(), retries: 0 });
   function packet(connection, flags, data = new Uint8Array(), seq = connection.seq) {
+    const localIp = connection.targetIp || serverIp;
     const out = new Uint8Array(14 + 20 + 20 + data.length);
     out.set(connection.mac); out.set(serverMac, 6); write16(out, 12, 0x0800);
     out[14] = 0x45; write16(out, 16, out.length - 14); write16(out, 18, connection.ipId++);
     out[22] = 64; out[23] = 6;
-    out.set(serverIp, 26); out.set(connection.clientIp, 30);
+    out.set(localIp, 26); out.set(connection.clientIp, 30);
     write16(out, 24, checksum(out.subarray(14, 34)));
     const tcp = 34;
     write16(out, tcp, connection.port); write16(out, tcp + 2, connection.clientPort);
     write32(out, tcp + 4, seq); write32(out, tcp + 8, connection.ack);
     out[tcp + 12] = 0x50; out[tcp + 13] = flags;
-    write16(out, tcp + 14, 8192);
+    write16(out, tcp + 14, connection.proxyWindow ?? receiveWindow);
     out.set(data, tcp + 20);
     const pseudo = new Uint8Array(12 + 20 + data.length);
-    pseudo.set(serverIp); pseudo.set(connection.clientIp, 4);
+    pseudo.set(localIp); pseudo.set(connection.clientIp, 4);
     pseudo[9] = 6; write16(pseudo, 10, 20 + data.length);
     pseudo.set(out.subarray(tcp), 12);
     write16(out, tcp + 16, checksum(pseudo));
@@ -102,6 +117,7 @@ export function createTcpService({ address, mac, onRequest, createSecureSession,
       connection.seq = (connection.seq + bytes.length) >>> 0;
       connection.position += bytes.length;
       connection.inflight = inFlight(connection.seq, frame);
+      if (connection.proxy) connection.inflight.dataBytes = bytes.length;
       return frame;
     }
     connection.output = null;
@@ -114,6 +130,33 @@ export function createTcpService({ address, mac, onRequest, createSecureSession,
       return frame;
     }
     return null;
+  }
+  function proxyReply(key, connection, result) {
+    if (connections.get(key) !== connection) return;
+    if (result.reset) {
+      if (frozenAt !== null) {
+        connection.proxyReset = true;
+        return;
+      }
+      connections.delete(key);
+      notifyClose(connection, 'proxy-reset');
+      return emit(packet(connection, 0x14));
+    }
+    if (result.written !== undefined) {
+      if (!result.written || connection.proxyWindow + result.written > receiveWindow) {
+        return proxyReply(key, connection, { reset: true });
+      }
+      const reopen = connection.proxyWindow < connection.mss;
+      connection.proxyWindow += result.written;
+      if (reopen && frozenAt === null) return emit(packet(connection, 0x10));
+      if (reopen) connection.windowUpdate = true;
+      return;
+    }
+    connection.lastSeen = Date.now();
+    if (result.data?.length) connection.queue.push(result.data);
+    if (result.close) connection.closing = true;
+    const frame = frozenAt === null && next(connection);
+    if (frame) return emit(frame);
   }
   function requestReady(connection) {
     const bytes = connection.request;
@@ -149,17 +192,22 @@ export function createTcpService({ address, mac, onRequest, createSecureSession,
   }
   async function onFrame(frame) {
     if (!(frame instanceof Uint8Array) || frame.length < 54 || read16(frame, 12) !== 0x0800 ||
-      frame[14] >>> 4 !== 4 || frame[23] !== 6 || !equals(frame.subarray(30, 34), serverIp)) return null;
+        frame[14] >>> 4 !== 4 || frame[23] !== 6) return null;
+    const targetIp = frame.subarray(30, 34);
+    const local = equals(targetIp, serverIp);
+    if (!local && !(proxyListener && targetIp[0] > 0 && targetIp[0] < 224 && equals(frame.subarray(0, 6), serverMac))) return null;
     const ihl = (frame[14] & 15) * 4, total = read16(frame, 16);
     if (ihl < 20 || total < ihl + 20 || 14 + total > frame.length || (read16(frame, 20) & 0x3fff)) return null;
     const offset = 14 + ihl, header = (frame[offset + 12] >>> 4) * 4;
     if (header < 20 || ihl + header > total) return null;
     const port = read16(frame, offset + 2);
-    const listener = listeners.get(port);
-    if (!listener && !(port === 80 && onRequest) && !(port === 443 && createSecureSession)) return null;
     const clientIp = frame.subarray(26, 30);
     const clientPort = read16(frame, offset);
-    const key = `${Array.from(clientIp).join('.')}:${clientPort}:${port}`;
+    const explicit = local && listeners.get(port);
+    const proxy = !explicit && !!proxyListener && port !== 0 && clientPort !== 0;
+    const listener = explicit || (proxy && proxyListener);
+    if (!listener && !(port === 80 && onRequest) && !(port === 443 && createSecureSession)) return null;
+    const key = `${clientIp.join('.')}:${clientPort}:${local ? '' : targetIp.join('.') + ':'}${port}`;
     const flags = frame[offset + 13], clientSeq = read32(frame, offset + 4);
     if (flags & 0x04) {
       const connection = connections.get(key);
@@ -172,7 +220,8 @@ export function createTcpService({ address, mac, onRequest, createSecureSession,
         existing.lastSeen = Date.now();
         return existing.synReply;
       }
-      if (connections.size >= 64 && !connections.has(key)) return null;
+      if (!proxy && connections.size >= 64 && !connections.has(key)) return null;
+      if (existing?.proxy) notifyClose(existing, 'replaced');
       let mss = 536;
       for (let cursor = offset + 20; cursor < offset + header;) {
         const kind = frame[cursor];
@@ -190,6 +239,11 @@ export function createTcpService({ address, mac, onRequest, createSecureSession,
         closing: false, position: 0, finSent: false,
         raw: !!listener, accepted: false,
         secure: !listener && port === 443 ? createSecureSession() : null };
+      if (proxy) {
+        connection.proxy = true;
+        connection.proxyWindow = receiveWindow;
+        connection.targetIp = targetIp.slice();
+      }
       connections.set(key, connection);
       if (emitFrame && !retransmitTimer) retransmitTimer = setInterval(tick, 250);
       const reply = packet(connection, 0x12);
@@ -204,19 +258,27 @@ export function createTcpService({ address, mac, onRequest, createSecureSession,
     connection.window = read16(frame, offset + 14);
     connection.lastSeen = Date.now();
     const acknowledged = read32(frame, offset + 8);
-    if ((flags & 0x10) && connection.inflight && acknowledged === connection.inflight.end) connection.inflight = null;
+    if ((flags & 0x10) && connection.inflight && acknowledged === connection.inflight.end) {
+      if (connection.proxy && connection.inflight.dataBytes) {
+        listener.onAck(peer(connection), connection.inflight.dataBytes);
+      }
+      connection.inflight = null;
+    }
     const payload = frame.subarray(offset + header, 14 + total);
     const replies = [];
     if (connection.raw && !connection.accepted) {
       if (!(flags & 0x10) || acknowledged !== connection.seq || clientSeq !== connection.ack) return null;
       connection.accepted = true;
-      try { enqueue(connection, await listener?.onConnect?.(peer(connection))); }
+      try {
+        if (connection.proxy) listener.onConnect(peer(connection), reply => proxyReply(key, connection, reply));
+        else enqueue(connection, await listener?.onConnect?.(peer(connection)));
+      }
       catch (error) {
         onDiagnostic(`TCP ${key}: ${error.message || error}`);
         connections.delete(key); return packet(connection, 0x14);
       }
     }
-    if (payload.length && clientSeq === connection.ack) {
+    if (payload.length && clientSeq === connection.ack && (!connection.proxy || payload.length <= connection.proxyWindow)) {
       if (!connection.raw && !connection.secure && connection.request.length + payload.length > 5 * 1024 * 1024 + 32768) {
         connections.delete(key); return packet(connection, 0x14);
       }
@@ -225,6 +287,7 @@ export function createTcpService({ address, mac, onRequest, createSecureSession,
         received.set(connection.request); received.set(payload, connection.request.length);
         connection.request = received;
       }
+      if (connection.proxy) connection.proxyWindow -= payload.length;
       connection.ack = (connection.ack + payload.length) >>> 0;
       replies.push(packet(connection, 0x10));
       if (connection.raw) {
@@ -256,12 +319,13 @@ export function createTcpService({ address, mac, onRequest, createSecureSession,
           return packet(connection, 0x14);
         }
       }
-    } else if (payload.length && clientSeq !== connection.ack) replies.push(packet(connection, 0x10));
+    } else if (payload.length) replies.push(packet(connection, 0x10));
     if ((flags & 0x01) && ((clientSeq + payload.length) >>> 0) === connection.ack) {
       connection.ack = (connection.ack + 1) >>> 0;
       replies.push(packet(connection, 0x10));
       connection.peerFinished = true;
-      if (connection.raw) connection.closing = true;
+      if (connection.proxy) listener.onEnd(peer(connection));
+      else if (connection.raw) connection.closing = true;
     }
     if (connection.peerFinished && connection.finSent && !connection.inflight) {
       notifyClose(connection, 'peer-fin'); connections.delete(key);
@@ -276,7 +340,7 @@ export function createTcpService({ address, mac, onRequest, createSecureSession,
     if (listeners.has(port) || (port === 80 && onRequest) || (port === 443 && createSecureSession)) throw Error('TCP port already bound');
     listeners.set(port, handlers);
     return () => { if (listeners.get(port) === handlers) {
-      for (const [key, connection] of connections) if (connection.raw && connection.port === port) {
+      for (const [key, connection] of connections) if (connection.raw && !connection.proxy && connection.port === port) {
         notifyClose(connection, 'listener-closed'); connections.delete(key);
       }
       listeners.delete(port);
@@ -291,11 +355,19 @@ export function createTcpService({ address, mac, onRequest, createSecureSession,
   onFrame.resume = () => {
     if (frozenAt === null) return;
     const elapsed = Date.now() - frozenAt;
-    for (const connection of connections.values()) {
+    frozenAt = null;
+    for (const [key, connection] of connections) {
       connection.lastSeen += elapsed;
       if (connection.inflight) connection.inflight.sentAt += elapsed;
+      if (connection.proxyReset) proxyReply(key, connection, { reset: true })?.catch(() => {});
+      else if (connection.proxy) {
+        const frame = next(connection);
+        if (frame || connection.windowUpdate) {
+          connection.windowUpdate = false;
+          emit(frame || packet(connection, 0x10)).catch(() => proxyReply(key, connection, { reset: true })?.catch(() => {}));
+        }
+      }
     }
-    frozenAt = null;
   };
   onFrame.snapshot = () => {
     const now = frozenAt ?? Date.now();

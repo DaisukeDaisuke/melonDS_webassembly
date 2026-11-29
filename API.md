@@ -268,6 +268,28 @@ const ap = await melondsVirtualNetwork.createAccessPoint({
 `data` は UDP データグラムまたは順序どおりに届く TCP ストリームの一部分を表す `Uint8Array`。TCPでメッセージ境界が必要な場合はハンドラで蓄積する。`address` / `port` は相手、`localAddress` / `localPort` はAP側。戻り値の `Uint8Array`、`ArrayBuffer`、バイナリビュー（`DataView` 等）の指定範囲をそのままアプリケーションペイロードとして送る。内容の解析・文字コード変換・アプリケーションプロトコルによる加工は行わない。UDP/IPヘッダー、チェックサム、IPフラグメント、TCPのシーケンス番号・ACK・セグメント分割などの通信処理はAP側が担当する。`undefined` または `null` で応答を省略する。UDPは `udp: { 486: { handlePacket: async packet => packet.data } }`、TCPは `tcp: { 8080: { handlePacket: async (data, peer) => data } }` でも登録できる（既存の関数形式・`onData` も引き続き使用可能）。TCPでは従来の `{ data, close }` 形式も使用できる。`network.dhcp: false` ではDS側に固定IPを設定する。DHCPが有効なとき、UDPポート67はDHCPが使う。
 `await ap.sendUdp({address: '255.255.255.255', port: 486, data})` でAPから送信できる。`address` を省略すると `clientAddress` になり、ユニキャスト送信はAPがDSのMACを学習した後に使用できる。`await ap.close()` でAPを取り除く。スクリプトAPを開いている間の `.mel` 全体保存は、任意のハンドラを復元できないためエラーになる。
 
+### WebSocket経由でDSを外部のUDP/TCPサービスに接続
+
+Windowsのコマンドプロンプトで `server\start.cmd` を実行する。Python 3.11以降が必要。第1引数は通信相手のIPv4アドレスで、コマンドが `server\.venv` を作成し、依存パッケージをインストールしてプロキシを起動する。
+
+```cmd
+server\start.cmd 192.168.0.13
+```
+
+プロキシは `Worker URL` を表示し、既定で `127.0.0.1:8766` に待ち受ける。WSSで接続するには、既存のTLS終端からこのWebSocketへ、元の `Origin` と `/ap/<token>` パスを保って転送する。ブラウザーにはTLS終端側の `wss://` URLを指定する。GitHub Pages以外から使う場合は、エミュレーターを配信するオリジンを `--origin http://localhost:8000` のように追加する。
+
+```js
+const ap = await melondsVirtualNetwork.createAccessPoint({
+  instanceId: 0,
+  ssid: 'ProxyAP',
+  proxy: 'wss://proxy.example.com/ap/<token>',
+});
+```
+
+DSをオープンの `ProxyAP` に接続すると、APに届いたDSのIPv4 UDP/TCPが転送される。例えばDSが `10.0.0.1:8080` にTCP接続すると、Pythonは第1引数のIPのポート8080へ接続する。UDPの `255.255.255.255` 宛ては、同じブロードキャストアドレスと宛先ポートでOSから送る。UDPの返信先にはOSが割り当てた送信元IP・ポートを使う。プロキシはその返信をOSから受信し、AP経由でDSに返す。TCPは双方向のストリームとして接続を維持する。
+
+UDPデータグラムとTCPストリームのペイロードはバイト列のまま転送される。Pythonの転送ログにはUDP/TCP、送信元と宛先のIP・ポート、転送したバイト数が出る。DHCPはAP内で処理し、明示的な `udp` / `tcp` ハンドラがあるポートでは通常どおりそのハンドラを使う。宛先を名前で指定する場合、DSのDNS問い合わせも転送先のUDP/TCPポート53へ届く。 `ap.close()` でWebSocketと関連するOSソケットを閉じる。
+
 ## 8. 全体保存 .mel
 
 `await melondsWorkspace.export()` → Blob。

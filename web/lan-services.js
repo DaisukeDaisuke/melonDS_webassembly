@@ -64,7 +64,8 @@ function udpReply(frame, { broadcast = false, ...fields }) {
 }
 
 export function createLanService({ address = '10.0.0.1', clientAddress = '10.0.0.100', mac = macDefault,
-  netmask = '255.255.255.0', dhcp = true, fragmentBytes = 1480, domains = {}, domainSuffixes = [], ignoreUnknownDomains = false, interceptDns = false } = {}) {
+  netmask = '255.255.255.0', dhcp = true, fragmentBytes = 1480, domains = {}, domainSuffixes = [], ignoreUnknownDomains = false, interceptDns = false } = {},
+  { udpFallback } = {}) {
   if (!Number.isInteger(fragmentBytes) || fragmentBytes < 8 || fragmentBytes > 1976 || fragmentBytes % 8) {
     throw new RangeError('UDP fragmentBytes must be a multiple of 8 from 8 to 1976');
   }
@@ -219,6 +220,18 @@ export function createLanService({ address = '10.0.0.1', clientAddress = '10.0.0
         targetIp: source, sourcePort: targetPort, targetPort: sourcePort, payload });
       const response = listener(request);
       return response && typeof response.then === 'function' ? response.then(respond) : respond(response);
+    }
+    if (udpFallback && sourcePort && targetPort && !(dhcp && targetPort === 67)) {
+      const broadcast = same(target, broadcastIp) || same(target, subnetBroadcast);
+      if (broadcast || (target[0] > 0 && target[0] < 224 && same(frame.subarray(0, 6), serverMac))) {
+        const source = frame.slice(start + 12, start + 16);
+        const targetMac = frame.slice(6, 12);
+        return udpFallback({ address: source.join('.'), port: sourcePort, destinationAddress: target.join('.'),
+          localPort: targetPort, data: frame.slice(udp + 8, udp + udpLength) },
+        (payload, replyPort) => udpFrame({ fragmentBytes, sourceMac: serverMac,
+          sourceIp: broadcast ? ip : target, targetIp: source, targetMac,
+          sourcePort: replyPort, targetPort: sourcePort, payload, ipId: nextId++ & 0xffff }));
+      }
     }
     if (targetPort !== 53 || udpLength < 20 || (!interceptDns && !same(frame.subarray(start + 16, start + 20), ip))) return null;
     const request = frame.subarray(udp + 8, udp + udpLength);
