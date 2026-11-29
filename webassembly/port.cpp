@@ -875,32 +875,10 @@ EMSCRIPTEN_KEEPALIVE int web_input_schedule_stop(int id) {
 }
 EMSCRIPTEN_KEEPALIVE int web_save_state(int id, int slot) {
     auto* inst = get(id); if (!inst || slot < 0 || slot >= 10) return -1;
-    bool suspended;
-    {
-        std::lock_guard<std::mutex> state(inst->debugMutex);
-        suspended = inst->debugSuspended;
-    }
-    if (!suspended) {
-        std::lock_guard<std::mutex> guard(inst->coreMutex);
-        return saveStateLocked(inst, slot);
-    }
-    // A savestate taken inside RunFrame would lose its scheduler continuation.
-    // Finish that frame without new traps, checkpoint at its real boundary,
-    // and return only after the runner has committed the slot.
-    {
-        std::lock_guard<std::mutex> guard(inst->coreMutex);
-        if (!inst->nds->CartInserted()) return -1;
-        std::lock_guard<std::mutex> state(inst->debugMutex);
-        inst->checkpointSlot = slot;
-        inst->checkpointMode = true;
-        inst->checkpointResult = -3;
-        inst->checkpointRequested = true;
-        inst->paused = false;
-        inst->debugWake.notify_all();
-    }
-    std::unique_lock<std::mutex> state(inst->debugMutex);
-    inst->debugWake.wait(state, [inst] { return !inst->checkpointRequested || !inst->alive.load(); });
-    return inst->checkpointResult;
+    // The parked debugger releases coreMutex before waiting. Serialize the
+    // current CPU and memory state while the runner stays parked.
+    std::lock_guard<std::mutex> guard(inst->coreMutex);
+    return saveStateLocked(inst, slot);
 }
 EMSCRIPTEN_KEEPALIVE int web_load_state(int id, int slot) {
     auto* inst = get(id); if (!inst || slot < 0 || slot >= 10) return -1;
