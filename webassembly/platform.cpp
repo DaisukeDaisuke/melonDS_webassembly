@@ -228,15 +228,16 @@ int Net_RecvPacket(u8* data, void* userdata) {
     auto& pending = netPending[instance];
     const auto* bssid = networkBssid(userdata);
     while (!pending.empty()) {
+        const auto& next = pending.front();
+        if (next.bssid != std::array<u8, 6>{} && (!bssid || !std::equal(next.bssid.begin(), next.bssid.end(), bssid))) {
+            pending.pop_front();
+            continue;
+        }
         // A scripted AP has a reliable local queue, unlike over-the-air Wi-Fi.
         // Do not consume its next Ethernet frame while the guest RX ring
         // cannot fit it. Wifi::USTimer would otherwise abort the reception.
-        const auto& next = pending.front();
-        if (next.bssid != std::array<u8, 6>{} && bssid &&
-            std::equal(next.bssid.begin(), next.bssid.end(), bssid) &&
-            !networkRxHasRoom(userdata, next.length)) return 0;
+        if (!networkRxHasRoom(userdata, next.length)) return 0;
         WebNetFrame frame = std::move(pending.front()); pending.pop_front();
-        if (frame.bssid != std::array<u8, 6>{} && (!bssid || !std::equal(frame.bssid.begin(), frame.bssid.end(), bssid))) continue;
         memcpy(data, frame.data.data(), frame.length);
         recordNet(frame);
         return frame.length;

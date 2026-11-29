@@ -62,7 +62,7 @@ export function createPacketControl(native, publish, invokeHandler) {
       const data = bytes(args.data); if (!data || data.length < 14 || data.length > 2048) throw Error('Ethernet frame must be 14..2048 bytes');
       if (pending.size >= 192) throw Error('Packet hold queue full');
       const packetId = `wifi:${id}:${serial++}`;
-      notify({ packetId, instanceId: id, medium: 'wifi', direction: 'RX', data });
+      notify({ packetId, instanceId: id, medium: 'wifi', direction: 'RX', data, bssid: args.bssid });
       return { instanceId: id, packetId, held: true };
     }
     if (name === 'pendingPackets') {
@@ -85,9 +85,12 @@ export function createPacketControl(native, publish, invokeHandler) {
       } else if (args.action === 'forward') {
         const value = data || packet.data;
         if (value.length < 14 || value.length > 2048) throw Error('Ethernet frame must be 14..2048 bytes');
-        const destination = args.destinationInstanceId ?? configuration(id, 'wifi')?.destinationInstanceId;
-        if (destination !== undefined || packet.direction === 'RX') {
-          await native.execute('injectNetworkFrame', { instanceId: destination === undefined ? id : instanceId(destination), data: value });
+        const rx = packet.direction === 'RX';
+        const destination = args.destinationInstanceId ?? (rx ? id : configuration(id, 'wifi')?.destinationInstanceId);
+        if (destination !== undefined) {
+          const target = instanceId(destination);
+          const bssid = rx && target === id ? packet.bssid : undefined;
+          await native.execute('injectNetworkFrame', { instanceId: target, data: value, bssid });
         } else publish({ ...packet.event, payload: Array.from(value), length: value.length, held: false, committed: true });
       }
       pending.delete(packet.packetId); return { instanceId: id, packetId: packet.packetId, action: args.action, committed: true };
