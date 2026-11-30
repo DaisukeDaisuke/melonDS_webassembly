@@ -1,5 +1,6 @@
 const protocol = 'melonds-ap-v3';
 const OPEN_UDP = 1, OPEN_TCP = 2, DATA = 3, CLOSE = 4, FIN = 5, FAILED = 6, WINDOW = 7, RESET = 8;
+const UDP_BIND = 9, UDP_PUSH = 10, UDP_READY = 11, UDP_SEND = 12;
 const HEADER_BYTES = 5;
 
 export async function connectApWebSocket(value) {
@@ -13,7 +14,8 @@ export async function connectApWebSocket(value) {
   const udp = new Map();
   const tcp = new Map();
   let nextId = 1;
-  let reset;
+  let reset, binding, inbound;
+  const fixedPorts = new Set();
 
   function send(kind, id, bytes = new Uint8Array()) {
     if (socket.readyState !== WebSocket.OPEN) throw Error('AP proxy WebSocket is closed');
@@ -77,6 +79,20 @@ export async function connectApWebSocket(value) {
       return;
     }
     if (reset) return;
+    if (id === 0 && kind === UDP_READY) {
+      binding?.finish(bytes.length === HEADER_BYTES + 1 && bytes[HEADER_BYTES] === 1
+        ? null : Error('Fixed UDP port is not configured or already in use'));
+      return;
+    }
+    if (id === 0 && kind === UDP_PUSH && bytes.length >= HEADER_BYTES + 4 && bytes.length <= HEADER_BYTES + 4 + 65507) {
+      const view = new DataView(bytes.buffer);
+      const sourcePort = view.getUint16(HEADER_BYTES), port = view.getUint16(HEADER_BYTES + 2);
+      if (sourcePort && fixedPorts.has(port)) {
+        Promise.resolve(inbound?.({ sourcePort, port, data: bytes.subarray(HEADER_BYTES + 4) }))
+          .catch(error => console.error('Fixed UDP delivery failed', error));
+      }
+      return;
+    }
     const flow = flows.get(id);
     if (!flow) return;
     const payload = bytes.subarray(HEADER_BYTES);
@@ -99,6 +115,7 @@ export async function connectApWebSocket(value) {
   });
   socket.addEventListener('close', () => {
     reset?.finish(Error('AP proxy WebSocket closed during reset'));
+    binding?.finish(Error('AP proxy WebSocket closed during UDP registration'));
     for (const flow of tcp.values()) failFlow(flow, false);
     flows.clear();
     udp.clear();
@@ -125,6 +142,25 @@ export async function connectApWebSocket(value) {
 
   const tcpKey = peer => `${peer.address}:${peer.port}>${peer.localAddress}:${peer.localPort}`;
   return {
+    async listenUdp(ports, deliver) {
+      if (!ports.length) return;
+      if (binding || fixedPorts.size) throw Error('Fixed UDP ports already registered');
+      const payload = new Uint8Array(ports.length * 2);
+      const view = new DataView(payload.buffer);
+      ports.forEach((port, index) => view.setUint16(index * 2, port));
+      inbound = deliver;
+      ports.forEach(port => fixedPorts.add(port));
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => binding?.finish(Error('Fixed UDP registration timed out; update proxy.py')), 10000);
+        binding = { finish(error) {
+          clearTimeout(timer);
+          binding = null;
+          if (error) { fixedPorts.clear(); reject(error); }
+          else resolve();
+        } };
+        try { send(UDP_BIND, 0, payload); } catch (error) { binding.finish(error); }
+      });
+    },
     reset() {
       if (reset) return reset.promise;
       flows.clear();
@@ -152,6 +188,16 @@ export async function connectApWebSocket(value) {
     },
     sendUdp(packet, deliver) {
       if (socket.readyState !== WebSocket.OPEN) return;
+      if (fixedPorts.has(packet.port)) {
+        const payload = new Uint8Array(5 + packet.data.length);
+        const view = new DataView(payload.buffer);
+        view.setUint16(0, packet.port);
+        view.setUint16(2, packet.localPort);
+        payload[4] = Number(packet.destinationAddress === '255.255.255.255');
+        payload.set(packet.data, 5);
+        send(UDP_SEND, 0, payload);
+        return;
+      }
       const key = `${packet.address}:${packet.port}>${packet.destinationAddress}:${packet.localPort}`;
       const flow = udp.get(key) || open(udp, key, packet.localPort, deliver, packet.destinationAddress === '255.255.255.255');
       flow.deliver = deliver;

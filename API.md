@@ -296,6 +296,36 @@ UDPデータグラムとTCPストリームのペイロードはバイト列の�
 
 プロキシAPがあるインスタンスのステートを読み込むときは、実行中の場合だけ先にポーズする。WebSocketの `RESET` で旧ソケットを閉じてからステートを読み込み、元が実行中だった場合だけ再開する。`.mel` の読み込みでは、置き換えるインスタンスごとに実行状態を確認し、実行中のものをポーズしてから全プロキシAPをリセットする。ロード先はROM装着時点から停止状態で、ワークスペースの復元後に保存時点で実行中だったインスタンスだけを再開する。WebSocketのサブプロトコルは `melonds-ap-v3` なので、ブラウザーとPythonサーバーを同じ版に更新する。
 
+### 外部から開始する UDP（固定ポート）
+Python の起動時にローカル IPv4 と UDP ポートを指定する。複数の `--udp-listen` を指定可能。WebSocket の待ち受けとは独立する。
+
+```cmd
+python server/proxy.py 192.168.0.13 --listen 127.0.0.1 --port 4542 --udp-listen 127.0.0.1:58881
+cloudflared tunnel --url http://127.0.0.1:4542
+```
+
+```js
+const setup = await melondsVirtualNetwork.createAccessPoint({
+  instanceId: 0, ssid: '******', bssid: '02:f0:77:77:77:79',
+  network: { address: '192.168.0.200', clientAddress: '192.168.0.176', dhcp: false },
+  proxy: 'wss://YOUR.trycloudflare.com/ap/TOKEN',
+  proxyUdpPorts: [58881]
+});
+```
+
+AP 作成時に固定ポートを登録する。起動時に bind されていないポートや別 AP が使用中のポートは拒否する。外部サービスはプロキシの待ち受け IP:58881 に送信する。受信元 IP は Python の target と一致する必要がある。DS に先に ARP/IP の通信があり、仮想 LAN が peer を発見していれば、DS 発の UDP を待たず AP の IP/MAC からユニキャストで配送する。DS の同じ送信元ポートからの UDP は固定ソケットを使って target へ送信する。未発見、停止中、ステート読込中の受信は破棄する。外部サービスは Hello 等を再送すること。固定ポートを同じ OS の同じ IP:port に別プロセスと重複 bind しない。マルチキャストグループは本オプションの対象外。
+
+元のらくらく無線スタートの Python 版は `server/rakuraku_wireless_start.py`。外部アプリとプロキシを同一 PC で起動する場合は、別のローカル IP に同じポートを bind する。
+
+```cmd
+python -m pip install cryptography
+python server/rakuraku_wireless_start.py --listen 192.168.0.13 --proxy-ip 127.0.0.1 --ds-mac AA:BB:CC:DD:EE:FF
+```
+
+`--ds-mac` はエミュレートされた DS の実際の MAC に置換する（UDP ペイロードだけでは MAC を取得できない）。AP の既定 MAC は上記 setup AP と同じ。外部 Python は 750 ms ごとに最大 18 回 Hello を送り、Type 2〜6 を処理する。DS が設定 AP に接続するタイミングで起動する。公開例の JS も `globalThis.rakurakuWirelessStartConfig = { proxy: 'wss://YOUR.trycloudflare.com/ap/TOKEN' }` を設定してから実行すると、JS 内部のペアリングではなく Python に転送する。
+
+GitHub Pages の既定許可 Origin は `https://daisukedaisuke.github.io`。別の Pages オリジンは `--origin https://example.github.io` を追加する。Origin を送信しないネイティブクライアントに限り必要なら `--allow-no-origin` を明示する。URL トークン認証は維持する。WebSocket は通常の CORS preflight を行わない。
+
 ## 8. 全体保存 .mel
 
 `await melondsWorkspace.export()` → Blob。
