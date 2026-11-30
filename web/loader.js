@@ -41,8 +41,8 @@ if (typeof window === 'undefined') {
 } else {
   const main = new URL('./main.js', document.currentScript.src);
   const worker = new URL('./loader.js', document.currentScript.src);
-  main.searchParams.set('v', buildId);
-  worker.searchParams.set('v', buildId);
+  main.search = buildId;
+  worker.search = buildId;
   globalThis.melondsBuild = buildId;
   (async () => {
     if (isSecureContext && 'serviceWorker' in navigator) {

@@ -5,7 +5,7 @@ import { createDq9WfcHandler, httpBytes } from './dq9-wfc.js';
 import { createSsl3Server } from './dq9/ssl3.js';
 import { createFileStore, dlcPath } from './file-store.js';
 import { connectApWebSocket } from './ap-websocket-proxy.js';
-import { apSecurity } from './ap-profile.js';
+import { apBytes, apSecurity } from './ap-profile.js';
 
 function handlersByPort(handlers, getHandler) {
   if (!handlers || typeof handlers !== 'object' || Array.isArray(handlers)) throw new TypeError('Expected a port-to-handler object');
@@ -115,6 +115,8 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
     const { instanceId: id, ssid, security = 'open', key = '', channel = 6, bssid,
       network = {}, udp = {}, tcp = {}, proxy: proxyUrl } = options;
     instanceId(id);
+    const ssidBytes = apBytes(ssid).slice();
+    const ssidKey = ssidBytes.join(',');
     if (!Number.isInteger(channel) || channel < 1 || channel > 14) throw new RangeError('Channel must be 1..14');
     const config = networkOptions(network);
     const udpHandlers = handlersByPort(udp, handler => typeof handler === 'function' ? handler : handler?.handlePacket);
@@ -128,7 +130,11 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
     const operation = mutateAccessPoints(id, async () => {
       if (proxied && closed) throw Error('The virtual network is closed');
       const points = accessPoints.get(id) || new Map();
-      const usedSlots = new Set([...points.values()].map(point => point.slot));
+      const existingPoints = [...points.values()];
+      if (existingPoints.some(point => point.ssidKey === ssidKey)) {
+        throw Error('An access point already uses that SSID in this instance');
+      }
+      const usedSlots = new Set(existingPoints.map(point => point.slot));
       const slot = [1, 2, 3, 4, 5, 6, 7].find(value => !usedSlots.has(value));
       if (slot === undefined) throw Error('No free virtual access point slots for this instance');
       const mac = apBssid(bssid, slot);
@@ -162,7 +168,7 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
       for (const [port, handler] of tcpListeners) stream.listen(port, { async onData(data, peer) {
         return opaqueTcpResponse(await handler(data, peer));
       } });
-      const point = { slot, proxied, onFrame: frame => lan(frame) || stream(frame), emitFrame,
+      const point = { slot, ssidKey, proxied, onFrame: frame => lan(frame) || stream(frame), emitFrame,
         close: () => { proxy?.close(); lan.close(); stream.close(); },
         suspend: stream.suspend, resume: stream.resume, settle: stream.settle };
       if (proxy) {
@@ -189,7 +195,7 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
       }
       const isCurrent = () => accessPoints.get(id) === points && points.get(macKey) === point;
       try {
-        await api.configureAccessPoint({ instanceId: id, slot, ssid, security, key, channel, bssid: mac });
+        await api.configureAccessPoint({ instanceId: id, slot, ssid: ssidBytes, security, key, channel, bssid: mac });
       } catch (error) {
         point.close();
         throw error;

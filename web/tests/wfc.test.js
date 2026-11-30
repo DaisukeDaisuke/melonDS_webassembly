@@ -115,7 +115,7 @@ test('TCP answers handshake and paces HTTP response by client ACK', async () => 
   assert.equal(fin[0][47] & 1, 1);
 });
 
-test('scripted AP dispatches opaque UDP and TCP payloads by BSSID and port', async () => {
+test('scripted AP keeps forwarding UDP and TCP after a duplicate SSID is rejected', async () => {
   const udpResponse = Uint8Array.of(0, 255, 128, 65, 13, 10, 0);
   const tcpResponse = Uint8Array.of(71, 69, 84, 0, 255, 128, 13, 10);
   const padded = Uint8Array.of(99, ...udpResponse, 88);
@@ -128,10 +128,13 @@ test('scripted AP dispatches opaque UDP and TCP payloads by BSSID and port', asy
     async injectNetworkFrame(args) { replies.push(args); }
   });
   try {
-    const ap = await network.createAccessPoint({ instanceId: 0, ssid: 'TestAP', channel: 9,
+    const creating = network.createAccessPoint({ instanceId: 0, ssid: 'TestAP', channel: 9,
       network: { address: '192.168.0.200', clientAddress: '192.168.0.176', netmask: '255.255.255.128', dhcp: false },
       udp: { 486: { async handlePacket(packet) { received.push(packet); return new DataView(padded.buffer, 1, udpResponse.length); } } },
       tcp: { 8080: { async handlePacket(data, peer) { received.push({ ...peer, data }); return tcpResponse.buffer; } } } });
+    const duplicate = network.createAccessPoint({ instanceId: 0, ssid: apBytes('TestAP'), channel: 1,
+      proxy: 'not-a-websocket-url' });
+    const [ap] = await Promise.all([creating, assert.rejects(duplicate, /already uses that SSID/)]);
     const other = await network.createAccessPoint({ instanceId: 0, ssid: 'Other' });
     const [created, otherCreated] = operations;
     assert.equal(created.channel, 9);
@@ -182,6 +185,8 @@ test('scripted AP dispatches opaque UDP and TCP payloads by BSSID and port', asy
     assert.equal(received.length, 2);
     await other.close();
     assert.deepEqual(operations.slice(2), [{ instanceId: 0, slot: created.slot }, { instanceId: 0, slot: otherCreated.slot }]);
+    const reopened = await network.createAccessPoint({ instanceId: 0, ssid: 'TestAP' });
+    await reopened.close();
   } finally { await network.close(); }
 });
 
