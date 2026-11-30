@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
@@ -168,19 +169,25 @@ class FixedUdp(asyncio.DatagramProtocol):
     def datagram_received(self, data, peer):
         if peer[0] != self.hub.target or not peer[1] or len(data) > MAX_DATAGRAM:
             return
+        key = (self.port, peer[1])
+        previous = self.hub.routes.get(key)
+        if previous is not None and previous is not self:
+            self.hub.ambiguous.add(key)
+        self.hub.routes[key] = self
+        item = (peer[1], self.port, data)
         owner = self.hub.owners.get(self.port)
-        if owner is not None:
-            key = (self.port, peer[1])
-            previous = self.hub.routes.get(key)
-            if previous is not None and previous is not self:
-                self.hub.ambiguous.add(key)
-            self.hub.routes[key] = self
+        if owner is None:
+            # Preserve unsolicited packets arriving before AP/WS registration.
+            # Bound memory if the external service keeps transmitting.
+            self.hub.pending.setdefault(self.port, deque(maxlen=128)).append(item)
+        else:
             try:
-                owner.put_nowait((peer[1], self.port, data))
+                owner.put_nowait(item)
             except asyncio.QueueFull:
-                pass
-            else:
-                log_transfer("UDP-IN", peer, (self.address, self.port), len(data))
+                print(f"UDP receive queue full on {self.address}:{self.port}",
+                      file=sys.stderr, flush=True)
+                return
+        log_transfer("UDP-IN", peer, (self.address, self.port), len(data))
 
     def error_received(self, error):
         print(f"UDP listener {self.address}:{self.port}: {error}", file=sys.stderr, flush=True)
@@ -193,6 +200,7 @@ class FixedUdpHub:
         self.owners = {}
         self.routes = {}
         self.ambiguous = set()
+        self.pending = {}
 
     async def start(self, addresses):
         loop = asyncio.get_running_loop()
@@ -228,6 +236,13 @@ class FixedUdpHub:
             return False
         for port in ports:
             self.owners[port] = queue
+            for item in self.pending.pop(port, ()):
+                try:
+                    queue.put_nowait(item)
+                except asyncio.QueueFull:
+                    print(f"Buffered UDP delivery exceeded queue capacity on port {port}",
+                          file=sys.stderr, flush=True)
+                    break
         return True
 
     def release(self, queue):

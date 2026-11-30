@@ -24,6 +24,8 @@ class FixedUdpTest(unittest.IsolatedAsyncioTestCase):
         hub = FixedUdpHub("127.0.0.1")
         try:
             await hub.start([("127.0.0.2", port), ("127.0.0.3", port)])
+            await loop.sock_sendto(sender, b"before-bind", ("127.0.0.2", port))
+            await asyncio.sleep(0.02)
             async with serve(lambda ws: bridge(ws, "127.0.0.1", hub), "127.0.0.1", 0,
                              origins=[PAGES_ORIGIN], subprotocols=[PROTOCOL]) as server:
                 wsport = server.sockets[0].getsockname()[1]
@@ -31,6 +33,8 @@ class FixedUdpTest(unittest.IsolatedAsyncioTestCase):
                 async with connect(uri, origin=PAGES_ORIGIN, subprotocols=[PROTOCOL]) as ws:
                     await ws.send(HEADER.pack(UDP_BIND, 0) + struct.pack("!H", port))
                     self.assertEqual(await ws.recv(), HEADER.pack(UDP_READY, 0) + b"\x01")
+                    self.assertEqual(await asyncio.wait_for(ws.recv(), 2),
+                                     HEADER.pack(UDP_PUSH, 0) + struct.pack("!HH", port, port) + b"before-bind")
                     async with connect(uri, origin=PAGES_ORIGIN, subprotocols=[PROTOCOL]) as duplicate:
                         await duplicate.send(HEADER.pack(UDP_BIND, 0) + struct.pack("!H", port))
                         self.assertEqual(await duplicate.recv(), HEADER.pack(UDP_READY, 0) + b"\x00")
