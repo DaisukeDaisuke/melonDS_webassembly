@@ -7,6 +7,7 @@ on:
       - 'melonDS_w/**'
       - 'web/**'
       - 'webassembly/**'
+      - 'server/**'
       - '.github/workflows/build-web.yml'
   pull_request:
   workflow_dispatch:
