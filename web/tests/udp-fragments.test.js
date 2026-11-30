@@ -84,6 +84,20 @@ test('experiment-only tiny IPv4 fragments preserve offsets and reassemble UDP', 
   assert.throws(() => createLanService({ fragmentBytes: 1984 }), /multiple of 8/);
 });
 
+test('external-first UDP uses configured DS IP without a learned peer', () => {
+  const lan = createLanService({ address: '192.168.0.200', clientAddress: '192.168.0.176', dhcp: false });
+  try {
+    assert.deepEqual(lan.peers(), []);
+    const frame = lan.sendUdp({ address: '192.168.0.176', port: 58881,
+      sourcePort: 58881, data: Uint8Array.of(1, 2, 3), allowUnresolvedClient: true });
+    assert.deepEqual(Array.from(frame.subarray(0, 6)), [255, 255, 255, 255, 255, 255]);
+    assert.deepEqual(Array.from(frame.subarray(30, 34)), [192, 168, 0, 176]);
+    assert.equal(checksum(frame.subarray(14, 34)), 0);
+    assert.throws(() => lan.sendUdp({ address: '192.168.0.177', port: 58881,
+      sourcePort: 58881, data: Uint8Array.of(1), allowUnresolvedClient: true }), /peer/);
+  } finally { lan.close(); }
+});
+
 test('experimental jumbo IPv4 MTU sends a 1888-byte UDP segment in one frame', () => {
   const lan = createLanService({ address: '192.168.0.200', dhcp: false, fragmentBytes: 1920 });
   try {

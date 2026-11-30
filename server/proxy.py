@@ -21,7 +21,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 
-PROTOCOL = "melonds-ap-v3"
+PROTOCOL = "melonds-ap-v4"
 OPEN_UDP, OPEN_TCP, DATA, CLOSE, FIN, FAILED, WINDOW, RESET = range(1, 9)
 UDP_BIND, UDP_PUSH, UDP_READY, UDP_SEND = range(9, 13)
 HEADER = struct.Struct("!BI")
@@ -170,7 +170,11 @@ class FixedUdp(asyncio.DatagramProtocol):
             return
         owner = self.hub.owners.get(self.port)
         if owner is not None:
-            self.hub.routes[self.port] = self
+            key = (self.port, peer[1])
+            previous = self.hub.routes.get(key)
+            if previous is not None and previous is not self:
+                self.hub.ambiguous.add(key)
+            self.hub.routes[key] = self
             try:
                 owner.put_nowait((peer[1], self.port, data))
             except asyncio.QueueFull:
@@ -188,13 +192,28 @@ class FixedUdpHub:
         self.endpoints = {}
         self.owners = {}
         self.routes = {}
+        self.ambiguous = set()
 
     async def start(self, addresses):
         loop = asyncio.get_running_loop()
         for address, port in addresses:
             protocol = FixedUdp(self, address, port)
-            await loop.create_datagram_endpoint(lambda: protocol, local_addr=(address, port),
-                                                family=socket.AF_INET, allow_broadcast=True)
+            if ipaddress.IPv4Address(address).is_multicast:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    sock.bind(("", port))
+                    membership = socket.inet_aton(address) + socket.inet_aton("0.0.0.0")
+                    sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
+                    sock.setblocking(False)
+                    await loop.create_datagram_endpoint(lambda: protocol, sock=sock)
+                except BaseException:
+                    sock.close()
+                    raise
+            else:
+                await loop.create_datagram_endpoint(lambda: protocol, local_addr=(address, port),
+                                                    family=socket.AF_INET, allow_broadcast=True)
             self.endpoints.setdefault(port, []).append(protocol)
             print(f"UDP listener: {address}:{port}", flush=True)
 
@@ -215,19 +234,38 @@ class FixedUdpHub:
         for port, owner in list(self.owners.items()):
             if owner is queue:
                 del self.owners[port]
-                self.routes.pop(port, None)
+                for key in list(self.routes):
+                    if key[0] == port:
+                        del self.routes[key]
+                self.ambiguous = {key for key in self.ambiguous if key[0] != port}
 
-    def send(self, queue, source, destination, broadcast, data):
+    def send(self, queue, source, destination, mode, data, group=None):
         if self.owners.get(source) is not queue or not destination or len(data) > MAX_DATAGRAM:
             return False
-        endpoint = self.routes.get(source)
+        key = (source, destination)
+        if key in self.ambiguous:
+            self.ambiguous.discard(key)
+            self.routes.pop(key, None)
+            print(f"Ambiguous UDP reply on {source}:{destination}; not sending from wrong IP",
+                  file=sys.stderr, flush=True)
+            return None
+        endpoint = self.routes.pop(key, None)
         if endpoint is None:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
-                route.connect((self.target, destination))
-                address = route.getsockname()[0]
-            endpoints = self.endpoints[source]
-            endpoint = next((ep for ep in endpoints if ep.address == address), endpoints[0])
-        remote = ("255.255.255.255" if broadcast else self.target, destination)
+            candidates = self.endpoints[source]
+            if len(candidates) != 1:
+                print(f"UDP reply endpoint is unknown for {source}:{destination}",
+                      file=sys.stderr, flush=True)
+                return None
+            endpoint = candidates[0]
+        if mode == 1:
+            remote_ip = "255.255.255.255"
+        elif mode == 2:
+            if group is None or not ipaddress.IPv4Address(group).is_multicast:
+                return False
+            remote_ip = group
+        else:
+            remote_ip = self.target
+        remote = (remote_ip, destination)
         endpoint.transport.sendto(data, remote)
         log_transfer("UDP-OUT", (endpoint.address, source), remote, len(data))
         return True
@@ -302,13 +340,21 @@ async def bridge(websocket, target, fixed=None):
                 continue
 
             if kind == UDP_SEND and flow_id == 0:
-                if len(payload) < 5 or payload[4] not in (0, 1) or not fixed:
+                if len(payload) < 5 or payload[4] not in (0, 1, 2) or not fixed:
                     await websocket.close(1002, "Invalid fixed UDP frame")
                     break
                 source, destination = struct.unpack_from("!HH", payload)
-                if not fixed.send(incoming, source, destination, bool(payload[4]), payload[5:]):
-                    await websocket.close(1008, "UDP port not registered")
+                mode = payload[4]
+                if mode == 2 and len(payload) < 9:
+                    await websocket.close(1002, "Invalid multicast UDP frame")
                     break
+                group = socket.inet_ntoa(payload[5:9]) if mode == 2 else None
+                data = payload[9:] if mode == 2 else payload[5:]
+                outcome = fixed.send(incoming, source, destination, mode, data, group)
+                if outcome is False:
+                    await websocket.close(1008, "Invalid fixed UDP route")
+                    break
+                # An ambiguous reply is dropped without taking the AP down.
                 continue
 
             if kind == RESET and flow_id == 0 and not payload:
@@ -410,11 +456,11 @@ def udp_endpoint(value):
         host, port = value.rsplit(":", 1)
         ip = ipaddress.IPv4Address(host)
         port = int(port)
-        if ip.is_multicast or ip.is_unspecified or ip.is_reserved or not 1 <= port <= 65535:
+        if ip.is_unspecified or (ip.is_reserved and not ip.is_multicast) or not 1 <= port <= 65535:
             raise ValueError
         return str(ip), port
     except ValueError:
-        raise argparse.ArgumentTypeError("expected local unicast IPv4:PORT") from None
+        raise argparse.ArgumentTypeError("expected local IPv4 or multicast group:PORT") from None
 
 
 def main():

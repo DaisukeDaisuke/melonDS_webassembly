@@ -223,7 +223,8 @@ export function createLanService({ address = '10.0.0.1', clientAddress = '10.0.0
     }
     if (udpFallback && sourcePort && targetPort && !(dhcp && targetPort === 67)) {
       const broadcast = same(target, broadcastIp) || same(target, subnetBroadcast);
-      if (broadcast || (target[0] > 0 && target[0] < 224 && same(frame.subarray(0, 6), serverMac))) {
+      const multicast = target[0] >= 224 && target[0] <= 239;
+      if (broadcast || multicast || (target[0] > 0 && target[0] < 224 && same(frame.subarray(0, 6), serverMac))) {
         const source = frame.slice(start + 12, start + 16);
         const targetMac = frame.slice(6, 12);
         return udpFallback({ address: source.join('.'), port: sourcePort, destinationAddress: target.join('.'),
@@ -285,9 +286,10 @@ export function createLanService({ address = '10.0.0.1', clientAddress = '10.0.0
     return () => { if (bindings.get(localPort) === handler) bindings.delete(localPort); };
   };
   onFrame.peers = () => [...neighbors].map(([address, mac]) => ({ address, mac: Array.from(mac) }));
-  onFrame.sendUdp = ({ address = clientAddress, port: targetPort, sourcePort = targetPort, data, fragmentBytes: packetFragmentBytes = fragmentBytes }) => {
+  onFrame.sendUdp = ({ address = clientAddress, port: targetPort, sourcePort = targetPort, data, fragmentBytes: packetFragmentBytes = fragmentBytes, allowUnresolvedClient = false }) => {
     const targetIp = ipv4(address);
-    const targetMac = same(targetIp, broadcastIp) || same(targetIp, subnetBroadcast) ? broadcastMac : neighbors.get(targetIp.join('.'));
+    const targetMac = same(targetIp, broadcastIp) || same(targetIp, subnetBroadcast) ||
+      (allowUnresolvedClient && same(targetIp, clientIp)) ? broadcastMac : neighbors.get(targetIp.join('.'));
     if (!targetMac) throw new Error('UDP peer has not been discovered by the virtual LAN');
     return udpFrame({ sourceMac: serverMac, targetMac, sourceIp: ip, targetIp,
       sourcePort, targetPort, payload: data, ipId: nextId++ & 0xffff, fragmentBytes: packetFragmentBytes });

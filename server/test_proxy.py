@@ -7,10 +7,13 @@ from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
 from proxy import (FixedUdpHub, bridge, PROTOCOL, PAGES_ORIGIN, HEADER, UDP_BIND,
-                   UDP_PUSH, UDP_READY, UDP_SEND, RESET)
+                   UDP_PUSH, UDP_READY, UDP_SEND, RESET, udp_endpoint)
 
 
 class FixedUdpTest(unittest.IsolatedAsyncioTestCase):
+    def test_multicast_listener_argument(self):
+        self.assertEqual(udp_endpoint('225.225.225.225:58881'), ('225.225.225.225', 58881))
+
     async def test_unsolicited_receive_and_same_port_reply(self):
         loop = asyncio.get_running_loop()
         # Reserve a port on the actual external service (different loopback IP).
@@ -38,6 +41,14 @@ class FixedUdpTest(unittest.IsolatedAsyncioTestCase):
                         await ws.send(HEADER.pack(UDP_SEND, 0) + struct.pack("!HHB", port, port, 0) + b"reply")
                         data, peer = await asyncio.wait_for(loop.sock_recvfrom(sender, 1024), 2)
                         self.assertEqual((data, peer), (b"reply", (address, port)))
+                    # Two listeners on one port with a concurrent reply are ambiguous.
+                    await loop.sock_sendto(sender, b"first", ("127.0.0.2", port))
+                    await asyncio.wait_for(ws.recv(), 2)
+                    await loop.sock_sendto(sender, b"second", ("127.0.0.3", port))
+                    await asyncio.wait_for(ws.recv(), 2)
+                    await ws.send(HEADER.pack(UDP_SEND, 0) + struct.pack("!HHB", port, port, 0) + b"unroutable")
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(loop.sock_recvfrom(sender, 1024), 0.1)
                     await ws.send(HEADER.pack(RESET, 0))
                     self.assertEqual(await ws.recv(), HEADER.pack(RESET, 0))
                     await loop.sock_sendto(sender, b"again", ("127.0.0.2", port))

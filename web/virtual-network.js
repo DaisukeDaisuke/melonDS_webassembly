@@ -214,9 +214,10 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
           await proxy.listenUdp(fixedPorts, async ({ sourcePort, port, data }) => {
             const epoch = generation;
             if (!currentTraffic(epoch) || paused || suspended) return;
-            const [peer] = lan.peers();
-            if (!peer) return;
-            await emitFrame(lan.sendUdp({ address: peer.address, sourcePort, port, data }));
+            // No DS-originated ARP or UDP is needed: target the configured guest IP.
+            // Broadcast only the Ethernet destination until the guest MAC is learned.
+            await emitFrame(lan.sendUdp({ address: config.clientAddress, sourcePort,
+              port, data, allowUnresolvedClient: true }));
           });
         } catch (error) {
           try { await api.removeAccessPoint({ instanceId: id, slot }); }

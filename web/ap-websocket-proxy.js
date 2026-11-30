@@ -1,4 +1,4 @@
-const protocol = 'melonds-ap-v3';
+const protocol = 'melonds-ap-v4';
 const OPEN_UDP = 1, OPEN_TCP = 2, DATA = 3, CLOSE = 4, FIN = 5, FAILED = 6, WINDOW = 7, RESET = 8;
 const UDP_BIND = 9, UDP_PUSH = 10, UDP_READY = 11, UDP_SEND = 12;
 const HEADER_BYTES = 5;
@@ -189,12 +189,15 @@ export async function connectApWebSocket(value) {
     sendUdp(packet, deliver) {
       if (socket.readyState !== WebSocket.OPEN) return;
       if (fixedPorts.has(packet.port)) {
-        const payload = new Uint8Array(5 + packet.data.length);
+        const firstOctet = Number(packet.destinationAddress.split('.')[0]);
+        const multicast = firstOctet >= 224 && firstOctet <= 239;
+        const payload = new Uint8Array(5 + (multicast ? 4 : 0) + packet.data.length);
         const view = new DataView(payload.buffer);
         view.setUint16(0, packet.port);
         view.setUint16(2, packet.localPort);
-        payload[4] = Number(packet.destinationAddress === '255.255.255.255');
-        payload.set(packet.data, 5);
+        payload[4] = multicast ? 2 : Number(packet.destinationAddress === '255.255.255.255');
+        if (multicast) payload.set(packet.destinationAddress.split('.').map(Number), 5);
+        payload.set(packet.data, multicast ? 9 : 5);
         send(UDP_SEND, 0, payload);
         return;
       }
