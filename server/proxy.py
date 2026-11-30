@@ -456,7 +456,7 @@ async def serve_proxy(args):
         await fixed.start(args.udp_listen)
         async with serve(partial(bridge, target=str(args.target), fixed=fixed), args.listen, args.port,
                          origins=origins, subprotocols=[PROTOCOL], process_request=authenticate,
-                         compression=None, max_size=HEADER.size + 5 + MAX_DATAGRAM):
+                         compression=None, max_size=HEADER.size + 9 + MAX_DATAGRAM):
             host = args.listen if args.listen != "0.0.0.0" else "127.0.0.1"
             if ":" in host:
                 host = f"[{host}]"
