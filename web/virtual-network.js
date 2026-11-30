@@ -113,7 +113,7 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
   }
   async function createAccessPoint(options = {}) {
     const { instanceId: id, ssid, security = 'open', key = '', channel = 6, bssid,
-      network = {}, udp = {}, tcp = {}, proxy: proxyUrl } = options;
+      network = {}, udp = {}, tcp = {}, proxy: proxyUrl, proxyUdpPorts = [] } = options;
     instanceId(id);
     const ssidBytes = apBytes(ssid).slice();
     const ssidKey = ssidBytes.join(',');
@@ -123,6 +123,12 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
     const tcpListeners = handlersByPort(tcp, listener => typeof listener === 'function' ? listener : listener?.onData ?? listener?.handlePacket);
     if (config.dhcp && udpHandlers.has(67)) throw new RangeError('UDP port 67 is reserved by this AP’s DHCP server');
     const proxied = proxyUrl !== undefined;
+    if (!Array.isArray(proxyUdpPorts) || proxyUdpPorts.length > 128) throw new TypeError('proxyUdpPorts must be an array of at most 128 UDP ports');
+    const fixedPorts = [...new Set(proxyUdpPorts.map(portNumber))];
+    if (fixedPorts.length && !proxied) throw new TypeError('proxyUdpPorts requires proxy');
+    if (fixedPorts.some(port => udpHandlers.has(port) || (config.dhcp && port === 67))) {
+      throw new RangeError('Fixed UDP ports cannot overlap local UDP/DHCP handlers');
+    }
     if (proxied && typeof proxyUrl !== 'string') throw new TypeError('AP proxy must be a WebSocket URL');
     if (proxied && (apSecurity(security) !== 0 || 'key' in Object(options))) {
       throw new TypeError('AP proxy supports only open security. Omit the key option.');
@@ -203,6 +209,25 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
       points.set(macKey, point);
       accessPoints.set(id, points);
       if (suspended) point.suspend();
+      if (fixedPorts.length) {
+        try {
+          await proxy.listenUdp(fixedPorts, async ({ sourcePort, port, data }) => {
+            const epoch = generation;
+            if (!currentTraffic(epoch) || paused || suspended) return;
+            const [peer] = lan.peers();
+            if (!peer) return;
+            await emitFrame(lan.sendUdp({ address: peer.address, sourcePort, port, data }));
+          });
+        } catch (error) {
+          try { await api.removeAccessPoint({ instanceId: id, slot }); }
+          finally {
+            points.delete(macKey);
+            if (!points.size) accessPoints.delete(id);
+            point.close();
+          }
+          throw error;
+        }
+      }
       return Object.freeze({ instanceId: id, ssid, security, channel, bssid: mac.map(n => n.toString(16).padStart(2, '0')).join(':'),
         network: Object.freeze(config),
         async sendUdp(message) {

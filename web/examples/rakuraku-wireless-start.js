@@ -18,6 +18,22 @@ void (async () => {
     throw Error('Load BIOS7, BIOS9 and firmware before running wireless setup');
   }
   await globalThis.rakurakuWirelessStart?.stop();
+  if (config.proxy !== undefined) {
+    if (config.security !== 'open' || config.key !== '') throw Error('Proxy mode requires open security');
+    const radio = { instanceId: config.instanceId, channel: config.channel, proxy: config.proxy };
+    const final = await virtual.createAccessPoint({ ...radio, ssid: config.ssid, network: config.network,
+      bssid: config.bssid ?? '02:f0:77:77:77:78' });
+    let setup;
+    try {
+      setup = await virtual.createAccessPoint({ ...radio, ssid: config.setupSsid,
+        bssid: config.setupBssid ?? '02:f0:77:77:77:79',
+        network: { ...config.network, dhcp: false }, proxyUdpPorts: [58881] });
+    } catch (error) { await final.close(); throw error; }
+    globalThis.rakurakuWirelessStart = Object.freeze({ setup, final,
+      async stop() { await Promise.all([setup.close(), final.close()]); } });
+    console.info('External wireless setup AP created', { setup: setup.ssid, final: final.ssid });
+    return;
+  }
   const encoder = new TextEncoder();
   const u16 = (bytes, offset) => (bytes[offset] << 8) | bytes[offset + 1];
   const put16 = (bytes, offset, value) => { bytes[offset] = value >>> 8; bytes[offset + 1] = value & 255; };
