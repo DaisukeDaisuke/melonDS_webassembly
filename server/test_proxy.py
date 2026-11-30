@@ -6,13 +6,57 @@ import unittest
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
-from proxy import (FixedUdpHub, bridge, PROTOCOL, PAGES_ORIGIN, HEADER, UDP_BIND,
-                   UDP_PUSH, UDP_READY, UDP_SEND, RESET, udp_endpoint)
+from proxy import (AP_REGISTRATION, FixedUdpHub, bridge, OPEN_UDP, PROTOCOL,
+                   TRANSFER_PROTOCOL, TRANSFER, TRANSFER_FIELDS, PAGES_ORIGIN,
+                   HEADER, UDP_BIND, UDP_PUSH, UDP_READY, UDP_SEND, RESET, udp_endpoint)
 
 
 class FixedUdpTest(unittest.IsolatedAsyncioTestCase):
     def test_multicast_listener_argument(self):
         self.assertEqual(udp_endpoint('225.225.225.225:58881'), ('225.225.225.225', 58881))
+
+    async def test_registration_delivers_udp_received_before_websocket_and_logs_unchanged_metadata(self):
+        loop = asyncio.get_running_loop()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.bind(("127.0.0.1", 0))
+            sender.setblocking(False)
+            source_ip, source_port = sender.getsockname()
+            listener_ip, port = "127.0.0.2", source_port
+            data = bytes(range(40))
+            # The actual sender differs from the proxy's default outbound target.
+            hub = FixedUdpHub("127.0.0.3")
+            try:
+                await hub.start([(listener_ip, port)])
+                await loop.sock_sendto(sender, data, (listener_ip, port))
+                async with asyncio.timeout(2):
+                    while not hub.pending.get(port):
+                        await asyncio.sleep(0)
+
+                async with serve(lambda ws: bridge(ws, hub.target, hub), "127.0.0.1", 0,
+                                 origins=[PAGES_ORIGIN], subprotocols=[TRANSFER_PROTOCOL, PROTOCOL]) as server:
+                    uri = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+                    async with connect(uri, origin=PAGES_ORIGIN, subprotocols=[TRANSFER_PROTOCOL, PROTOCOL]) as ws:
+                        self.assertEqual(ws.subprotocol, TRANSFER_PROTOCOL)
+                        ssid = b"TEST"
+                        register = AP_REGISTRATION.pack(0, 0, bytes.fromhex("02f077777779"),
+                                                        socket.inet_aton("192.168.0.200"),
+                                                        socket.inet_aton("192.168.0.176"), len(ssid))
+                        await ws.send(HEADER.pack(UDP_BIND, 0) + register + ssid)
+                        self.assertEqual(await asyncio.wait_for(ws.recv(), 2),
+                                         HEADER.pack(UDP_READY, 0) + struct.pack("!BH", 1, port))
+                        self.assertEqual(await asyncio.wait_for(ws.recv(), 2),
+                                         HEADER.pack(UDP_PUSH, 0) + struct.pack("!HH", source_port, port) + data)
+                        source = socket.inet_aton(source_ip), source_port
+                        destination = socket.inet_aton(listener_ip), port
+                        self.assertEqual(await asyncio.wait_for(ws.recv(), 2), HEADER.pack(TRANSFER, 0) +
+                                         TRANSFER_FIELDS.pack(OPEN_UDP, 1, *source, *destination, len(data)))
+                        await ws.send(HEADER.pack(UDP_SEND, 0) + struct.pack("!HHB", port, source_port, 0) + data)
+                        self.assertEqual(await asyncio.wait_for(loop.sock_recvfrom(sender, 65507), 2),
+                                         (data, (listener_ip, port)))
+                        self.assertEqual(await asyncio.wait_for(ws.recv(), 2), HEADER.pack(TRANSFER, 0) +
+                                         TRANSFER_FIELDS.pack(OPEN_UDP, 0, *destination, *source, len(data)))
+            finally:
+                hub.close()
 
     async def test_unsolicited_receive_and_same_port_reply(self):
         loop = asyncio.get_running_loop()

@@ -288,8 +288,8 @@ export function createLanService({ address = '10.0.0.1', clientAddress = '10.0.0
   onFrame.peers = () => [...neighbors].map(([address, mac]) => ({ address, mac: Array.from(mac) }));
   onFrame.sendUdp = ({ address = clientAddress, port: targetPort, sourcePort = targetPort, data, fragmentBytes: packetFragmentBytes = fragmentBytes, allowUnresolvedClient = false }) => {
     const targetIp = ipv4(address);
-    const targetMac = same(targetIp, broadcastIp) || same(targetIp, subnetBroadcast) ||
-      (allowUnresolvedClient && same(targetIp, clientIp)) ? broadcastMac : neighbors.get(targetIp.join('.'));
+    const targetMac = same(targetIp, broadcastIp) || same(targetIp, subnetBroadcast) ? broadcastMac :
+      neighbors.get(targetIp.join('.')) ?? (allowUnresolvedClient && same(targetIp, clientIp) ? broadcastMac : null);
     if (!targetMac) throw new Error('UDP peer has not been discovered by the virtual LAN');
     return udpFrame({ sourceMac: serverMac, targetMac, sourceIp: ip, targetIp,
       sourcePort, targetPort, payload: data, ipId: nextId++ & 0xffff, fragmentBytes: packetFragmentBytes });

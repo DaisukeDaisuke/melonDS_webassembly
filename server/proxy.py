@@ -9,28 +9,37 @@ from functools import partial
 from hmac import compare_digest
 from http import HTTPStatus
 import ipaddress
+import logging
 import os
 import re
 import secrets
 import selectors
+import signal
 import socket
 import struct
+import subprocess
 import sys
 from threading import Event, Thread
 
 from websockets.asyncio.server import serve
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 
 
 PROTOCOL = "melonds-ap-v4"
+TRANSFER_PROTOCOL = "melonds-ap-v5"
 OPEN_UDP, OPEN_TCP, DATA, CLOSE, FIN, FAILED, WINDOW, RESET = range(1, 9)
 UDP_BIND, UDP_PUSH, UDP_READY, UDP_SEND = range(9, 13)
+TRANSFER = 13
 HEADER = struct.Struct("!BI")
 PORT = struct.Struct("!H")
 CREDIT = struct.Struct("!I")
+TRANSFER_FIELDS = struct.Struct("!BB4sH4sHI")
+AP_REGISTRATION = struct.Struct("!BB6s4s4sB")
 MAX_DATAGRAM = 65507
 TCP_WINDOW = 65536
 PAGES_ORIGIN = "https://daisukedaisuke.github.io"
+QUICK_TUNNEL_HOST = re.compile(r"\|\s+https://([a-z0-9-]+\.trycloudflare\.com)\s+\|")
+logger = logging.getLogger("melonds.ap_proxy")
 
 
 @dataclass
@@ -47,7 +56,7 @@ def log_transfer(protocol, source, destination, size):
     print(f"{protocol} {source[0]}:{source[1]} -> {destination[0]}:{destination[1]} {size} B", flush=True)
 
 
-async def udp_flow(target, port, broadcast, flow, send):
+async def udp_flow(target, port, broadcast, flow, send, report):
     loop = asyncio.get_running_loop()
     remote = ("255.255.255.255" if broadcast else target, port)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
@@ -82,7 +91,7 @@ async def udp_flow(target, port, broadcast, flow, send):
             while True:
                 data = await flow.outbound.get()
                 await loop.sock_sendto(sock, data, remote)
-                log_transfer("UDP", local, remote, len(data))
+                await report(OPEN_UDP, False, local, remote, len(data))
 
         async def read():
             while True:
@@ -92,7 +101,7 @@ async def udp_flow(target, port, broadcast, flow, send):
                 data, peer = datagram
                 if not await send(DATA, PORT.pack(peer[1]) + data):
                     return
-                log_transfer("UDP", peer, local, len(data))
+                await report(OPEN_UDP, True, peer, local, len(data))
 
         receiver = Thread(target=receive, name=f"udp-{local[1]}")
         try:
@@ -116,7 +125,7 @@ async def run_pumps(read, write):
         await asyncio.gather(*pumps, return_exceptions=True)
 
 
-async def tcp_flow(target, port, flow, send):
+async def tcp_flow(target, port, flow, send, report):
     reader, writer = await asyncio.wait_for(
         asyncio.open_connection(target, port, family=socket.AF_INET), timeout=10
     )
@@ -134,14 +143,14 @@ async def tcp_flow(target, port, flow, send):
             flow.credit -= len(data)
             if not await send(DATA, data):
                 return
-            log_transfer("TCP", remote, local, len(data))
+            await report(OPEN_TCP, True, remote, local, len(data))
         await send(FIN)
 
     async def write():
         while (data := await flow.outbound.get()) is not None:
             writer.write(data)
             await writer.drain()
-            log_transfer("TCP", local, remote, len(data))
+            await report(OPEN_TCP, False, local, remote, len(data))
             if not await send(WINDOW, CREDIT.pack(len(data))):
                 return
         writer.write_eof()
@@ -167,19 +176,22 @@ class FixedUdp(asyncio.DatagramProtocol):
         self.transport = transport
 
     def datagram_received(self, data, peer):
-        if peer[0] != self.hub.target or not peer[1] or len(data) > MAX_DATAGRAM:
-            return
+        local = (self.address, self.port)
+        log_transfer("UDP", peer, local, len(data))
         key = (self.port, peer[1])
+        route = (self, peer[0])
         previous = self.hub.routes.get(key)
-        if previous is not None and previous is not self:
+        if previous is not None and previous != route:
             self.hub.ambiguous.add(key)
-        self.hub.routes[key] = self
-        item = (peer[1], self.port, data)
+        self.hub.routes[key] = route
+        item = (peer, local, data)
         owner = self.hub.owners.get(self.port)
         if owner is None:
             # Preserve unsolicited packets arriving before AP/WS registration.
-            # Bound memory if the external service keeps transmitting.
-            self.hub.pending.setdefault(self.port, deque(maxlen=128)).append(item)
+            pending = self.hub.pending.setdefault(self.port, deque(maxlen=128))
+            if len(pending) == pending.maxlen:
+                logger.warning("UDP startup buffer full on %s:%d", *local)
+            pending.append(item)
         else:
             try:
                 owner.put_nowait(item)
@@ -187,7 +199,6 @@ class FixedUdp(asyncio.DatagramProtocol):
                 print(f"UDP receive queue full on {self.address}:{self.port}",
                       file=sys.stderr, flush=True)
                 return
-        log_transfer("UDP-IN", peer, (self.address, self.port), len(data))
 
     def error_received(self, error):
         print(f"UDP listener {self.address}:{self.port}: {error}", file=sys.stderr, flush=True)
@@ -230,6 +241,10 @@ class FixedUdpHub:
             for endpoint in endpoints:
                 endpoint.transport.close()
 
+    def available(self, excluded, queue):
+        return [port for port in self.endpoints if port not in excluded
+                and self.owners.get(port, queue) is queue]
+
     def subscribe(self, ports, queue):
         if any(port not in self.endpoints or
                (port in self.owners and self.owners[port] is not queue) for port in ports):
@@ -264,14 +279,17 @@ class FixedUdpHub:
             print(f"Ambiguous UDP reply on {source}:{destination}; not sending from wrong IP",
                   file=sys.stderr, flush=True)
             return None
-        endpoint = self.routes.pop(key, None)
-        if endpoint is None:
+        route = self.routes.pop(key, None)
+        if route is None:
             candidates = self.endpoints[source]
             if len(candidates) != 1:
                 print(f"UDP reply endpoint is unknown for {source}:{destination}",
                       file=sys.stderr, flush=True)
                 return None
             endpoint = candidates[0]
+            peer_ip = self.target
+        else:
+            endpoint, peer_ip = route
         if mode == 1:
             remote_ip = "255.255.255.255"
         elif mode == 2:
@@ -279,17 +297,18 @@ class FixedUdpHub:
                 return False
             remote_ip = group
         else:
-            remote_ip = self.target
+            remote_ip = peer_ip
         remote = (remote_ip, destination)
         endpoint.transport.sendto(data, remote)
-        log_transfer("UDP-OUT", (endpoint.address, source), remote, len(data))
-        return True
+        return (endpoint.address, source), remote
 
 
 async def bridge(websocket, target, fixed=None):
     flows = {}
     tasks = set()
     incoming = asyncio.Queue(maxsize=128)
+    udp_ready = asyncio.Event()
+    transfers = websocket.subprotocol == TRANSFER_PROTOCOL
 
     async def send(kind, flow_id, data=b""):
         try:
@@ -298,11 +317,21 @@ async def bridge(websocket, target, fixed=None):
             return False
         return True
 
+    async def report(kind, received, source, destination, size, *, logged=False):
+        if not logged:
+            log_transfer("UDP" if kind == OPEN_UDP else "TCP", source, destination, size)
+        if transfers:
+            await send(TRANSFER, 0, TRANSFER_FIELDS.pack(
+                kind, received, socket.inet_aton(source[0]), source[1],
+                socket.inet_aton(destination[0]), destination[1], size))
+
     async def push_udp():
+        await udp_ready.wait()
         while True:
             source, destination, data = await incoming.get()
-            if not await send(UDP_PUSH, 0, PORT.pack(source) + PORT.pack(destination) + data):
+            if not await send(UDP_PUSH, 0, PORT.pack(source[1]) + PORT.pack(destination[1]) + data):
                 return
+            await report(OPEN_UDP, True, source, destination, len(data), logged=True)
 
     push_task = asyncio.create_task(push_udp())
 
@@ -328,10 +357,12 @@ async def bridge(websocket, target, fixed=None):
 
         try:
             if flow.kind == OPEN_UDP:
-                await udp_flow(target, port, broadcast, flow, relay)
+                await udp_flow(target, port, broadcast, flow, relay, report)
             else:
-                await tcp_flow(target, port, flow, relay)
-        except (OSError, TimeoutError):
+                await tcp_flow(target, port, flow, relay, report)
+        except Exception:
+            logger.exception("AP proxy %s flow %d to %s:%d failed",
+                             "UDP" if flow.kind == OPEN_UDP else "TCP", flow_id, target, port)
             await send(FAILED, flow_id)
         finally:
             if flows.get(flow_id) is flow:
@@ -347,11 +378,35 @@ async def bridge(websocket, target, fixed=None):
             flow = flows.get(flow_id)
 
             if kind == UDP_BIND and flow_id == 0:
-                ports = [port for (port,) in struct.iter_unpack("!H", payload)] if len(payload) % 2 == 0 else []
-                if not ports or len(ports) > 128 or not fixed or not fixed.subscribe(ports, incoming):
-                    await send(UDP_READY, 0, b"\x00")
-                else:
-                    await send(UDP_READY, 0, b"\x01")
+                automatic = False
+                ap = None
+                if transfers:
+                    if udp_ready.is_set() or len(payload) < AP_REGISTRATION.size:
+                        await send(UDP_READY, 0, b"\x00")
+                        continue
+                    selection, instance, bssid, address, client, ssid_size = AP_REGISTRATION.unpack_from(payload)
+                    ports_start = AP_REGISTRATION.size + ssid_size
+                    if (selection not in (0, 1) or instance >= 16 or ports_start > len(payload)
+                            or (len(payload) - ports_start) % PORT.size):
+                        await send(UDP_READY, 0, b"\x00")
+                        continue
+                    ssid = payload[AP_REGISTRATION.size:ports_start]
+                    ap = f"#{instance} {ssid!r} {bssid.hex(':')} {socket.inet_ntoa(address)} -> {socket.inet_ntoa(client)}"
+                    payload = payload[ports_start:]
+                    automatic = selection == 0
+                ports = [port for (port,) in PORT.iter_unpack(payload)] if len(payload) % PORT.size == 0 else []
+                if automatic:
+                    ports = fixed.available(set(ports), incoming) if fixed else []
+                registered = (transfers and not ports) or (
+                    fixed is not None and 0 < len(ports) <= 128 and fixed.subscribe(ports, incoming)
+                )
+                response = bytes([registered])
+                if registered and transfers:
+                    response += b"".join(map(PORT.pack, ports))
+                if not registered and ap:
+                    logger.warning("UDP registration failed for AP %s (ports %s)", ap, ports)
+                if await send(UDP_READY, 0, response) and registered:
+                    udp_ready.set()
                 continue
 
             if kind == UDP_SEND and flow_id == 0:
@@ -369,6 +424,8 @@ async def bridge(websocket, target, fixed=None):
                 if outcome is False:
                     await websocket.close(1008, "Invalid fixed UDP route")
                     break
+                if outcome:
+                    await report(OPEN_UDP, False, *outcome, len(data))
                 # An ambiguous reply is dropped without taking the AP down.
                 continue
 
@@ -417,8 +474,8 @@ async def bridge(websocket, target, fixed=None):
                     flow.write_closed = True
             else:
                 await fail_flow(flow_id)
-    except ConnectionClosed:
-        pass
+    except ConnectionClosedError as error:
+        logger.warning("AP proxy WebSocket closed unexpectedly: %s", error)
     finally:
         if fixed:
             fixed.release(incoming)
@@ -441,12 +498,76 @@ def print_proxy_url(url):
         print(f"{label}: {url}", flush=True)
 
 
+async def run_cloudflared(origin, path):
+    # Let the proxy handle Ctrl+C and terminate its own child.
+    options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+               if os.name == "nt" else {"start_new_session": True})
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "cloudflared", "tunnel", "--url", origin,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **options,
+        )
+    except FileNotFoundError as error:
+        raise RuntimeError("cloudflared was not found on PATH. Use --local-only for a local proxy.") from error
+
+    public_host = None
+    registered = False
+    published = False
+    try:
+        async with asyncio.timeout(45) as startup:
+            async for raw_line in process.stdout:
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                print(line, file=sys.stderr, flush=True)
+                match = QUICK_TUNNEL_HOST.search(line)
+                if match:
+                    public_host = match[1]
+                if "Registered tunnel connection" in line:
+                    registered = True
+                if not published and public_host and registered:
+                    startup.reschedule(None)
+                    print_proxy_url(f"wss://{public_host}{path}")
+                    published = True
+            raise RuntimeError(f"cloudflared exited with status {await process.wait()}")
+    except TimeoutError as error:
+        raise RuntimeError("cloudflared did not register a Quick Tunnel within 45 seconds") from error
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                if os.name == "nt":
+                    try:
+                        process.send_signal(signal.CTRL_BREAK_EVENT)
+                    except OSError as error:
+                        logger.warning("Could not send Ctrl+Break to cloudflared: %s", error)
+                        process.terminate()
+                else:
+                    process.terminate()
+            drained = asyncio.create_task(process.communicate())
+            try:
+                output, _ = await asyncio.wait_for(asyncio.shield(drained), timeout=5)
+            except TimeoutError:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                output, _ = await drained
+            if output:
+                print(output.decode("utf-8", errors="replace"), end="", file=sys.stderr, flush=True)
+
+
 async def serve_proxy(args):
     path = f"/ap/{args.token}"
 
     def authenticate(connection, request):
         if not compare_digest(request.path.encode(), path.encode()):
-            return connection.respond(HTTPStatus.NOT_FOUND, "Unknown AP proxy URL\n")
+            return connection.respond(
+                HTTPStatus.NOT_FOUND, "AP proxy URL does not match. Use the current proxy startup URL.\n"
+            )
+
+    def log_handshake_failure(_connection, request, response):
+        if response.status_code == HTTPStatus.SWITCHING_PROTOCOLS:
+            return
+        detail = response.body.decode("utf-8", errors="replace").strip().replace(args.token, "<token>")
+        logger.warning("AP proxy handshake HTTP %d %s: %r (Origin=%r; Sec-WebSocket-Protocol=%r)",
+                       response.status_code, response.reason_phrase, detail.partition("\n")[0],
+                       request.headers.get_all("Origin"), request.headers.get_all("Sec-WebSocket-Protocol"))
 
     origins = [PAGES_ORIGIN, *args.origin]
     if args.allow_no_origin:
@@ -455,13 +576,18 @@ async def serve_proxy(args):
     try:
         await fixed.start(args.udp_listen)
         async with serve(partial(bridge, target=str(args.target), fixed=fixed), args.listen, args.port,
-                         origins=origins, subprotocols=[PROTOCOL], process_request=authenticate,
+                         origins=origins, subprotocols=[TRANSFER_PROTOCOL, PROTOCOL], process_request=authenticate,
+                         process_response=log_handshake_failure,
                          compression=None, max_size=HEADER.size + 9 + MAX_DATAGRAM):
-            host = args.listen if args.listen != "0.0.0.0" else "127.0.0.1"
+            host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(args.listen, args.listen)
             if ":" in host:
                 host = f"[{host}]"
-            print_proxy_url(f"ws://{host}:{args.port}{path}")
-            await asyncio.Future()
+            address = f"{host}:{args.port}"
+            print_proxy_url(f"ws://{address}{path}")
+            if args.local_only:
+                await asyncio.Future()
+            else:
+                await run_cloudflared(f"http://{address}", path)
     finally:
         fixed.close()
 
@@ -483,6 +609,7 @@ def main():
     parser.add_argument("target", type=ipaddress.IPv4Address, help="real IPv4 destination for all DS traffic")
     parser.add_argument("--listen", default="127.0.0.1", help="WebSocket listen address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8766, help="WebSocket listen port (default: 8766)")
+    parser.add_argument("--local-only", action="store_true", help="skip launching a Cloudflare Quick Tunnel")
     parser.add_argument("--origin", action="append", default=[], help="allow an additional browser origin (e.g. https://example.github.io)")
     parser.add_argument("--allow-no-origin", action="store_true", help="allow native WebSocket clients without Origin")
     parser.add_argument("--udp-listen", action="append", type=udp_endpoint, default=[],
@@ -500,8 +627,8 @@ def main():
         asyncio.run(serve_proxy(args))
     except KeyboardInterrupt:
         pass
-    except OSError as error:
-        parser.exit(1, f"{error}\n")
+    except (OSError, RuntimeError) as error:
+        parser.exit(1, f"AP proxy: {error}\n")
 
 
 if __name__ == "__main__":

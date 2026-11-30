@@ -278,7 +278,7 @@ Windowsのコマンドプロンプトで `server\start.cmd` を実行する。Py
 server\start.cmd 192.168.0.13
 ```
 
-プロキシは `Worker URL` を表示し、既定で `127.0.0.1:8766` に待ち受ける。WSSで接続するには、既存のTLS終端からこのWebSocketへ、元の `Origin` と `/ap/<token>` パスを保って転送する。ブラウザーにはTLS終端側の `wss://` URLを指定する。GitHub Pages以外から使う場合は、エミュレーターを配信するオリジンを `--origin http://localhost:8000` のように追加する。
+既定で `127.0.0.1:8766` に待ち受け、PATHにある `cloudflared` でQuick Tunnelを起動する。`Public WSS` に、その起動回のトークン入りURLが表示される。ブラウザーの `proxy` にはそのURLを指定する。Ctrl+Cでプロキシとトンネルを終了する。既存のTLS終端を利用する場合は `--local-only` を指定し、元の `Origin` と `/ap/<token>` パスを保って転送する。GitHub Pages以外から使う場合は、エミュレーターを配信するオリジンを `--origin http://localhost:8000` のように追加する。
 
 ```js
 const ap = await melondsVirtualNetwork.createAccessPoint({
@@ -294,26 +294,24 @@ DSを `ProxyAP` に接続すると、APに届いたDSのIPv4 UDP/TCPが転送さ
 
 UDPデータグラムとTCPストリームのペイロードはバイト列のまま転送される。Pythonの転送ログにはUDP/TCP、送信元と宛先のIP・ポート、転送したバイト数が出る。DHCPはAP内で処理し、明示的な `udp` / `tcp` ハンドラがあるポートでは通常どおりそのハンドラを使う。宛先を名前で指定する場合、DSのDNS問い合わせも転送先のUDP/TCPポート53へ届く。 `ap.close()` でWebSocketと関連するOSソケットを閉じる。
 
-プロキシAPがあるインスタンスのステートを読み込むときは、実行中の場合だけ先にポーズする。WebSocketの `RESET` で旧ソケットを閉じてからステートを読み込み、元が実行中だった場合だけ再開する。`.mel` の読み込みでは、置き換えるインスタンスごとに実行状態を確認し、実行中のものをポーズしてから全プロキシAPをリセットする。ロード先はROM装着時点から停止状態で、ワークスペースの復元後に保存時点で実行中だったインスタンスだけを再開する。WebSocketのサブプロトコルは `melonds-ap-v4` なので、ブラウザーとPythonサーバーを同じ版に更新する。
+プロキシAPがあるインスタンスのステートを読み込むときは、実行中の場合だけ先にポーズする。WebSocketの `RESET` で旧ソケットを閉じてからステートを読み込み、元が実行中だった場合だけ再開する。`.mel` の読み込みでは、置き換えるインスタンスごとに実行状態を確認し、実行中のものをポーズしてから全プロキシAPをリセットする。ロード先はROM装着時点から停止状態で、ワークスペースの復元後に保存時点で実行中だったインスタンスだけを再開する。両端が `melonds-ap-v5` に対応している場合、Wi-FiパネルにもPythonと同じ送信元・宛先・ペイロードのバイト数が表示される。従来の `melonds-ap-v4` 接続も利用できる。
 
 ### 外部から開始する UDP（固定ポート）
 Python の起動時にローカル IPv4 と UDP ポートを指定する。複数の `--udp-listen` を指定可能。WebSocket の待ち受けとは独立する。
 
 ```cmd
 python server/proxy.py 192.168.0.13 --listen 127.0.0.1 --port 4542 --udp-listen 127.0.0.1:58881
-cloudflared tunnel --url http://127.0.0.1:4542
 ```
 
 ```js
 const setup = await melondsVirtualNetwork.createAccessPoint({
   instanceId: 0, ssid: '******', bssid: '02:f0:77:77:77:79',
   network: { address: '192.168.0.200', clientAddress: '192.168.0.176', dhcp: false },
-  proxy: 'wss://YOUR.trycloudflare.com/ap/TOKEN',
-  proxyUdpPorts: [58881]
+  proxy: 'wss://YOUR.trycloudflare.com/ap/TOKEN', // 起動時に表示された Public WSS
 });
 ```
 
-AP 作成時に固定ポートを登録する。起動時に bind されていないポートや別 AP が使用中のポートは拒否する。外部サービスはプロキシの待ち受け IP:58881 に送信する。受信元 IP は Python の target と一致する必要がある。DS からの先行 ARP/IP 通信に依存せず、設定された `clientAddress` へ配送する。MAC 未学習時は Ethernet ブロードキャストで送信し、IPv4 の宛先は `clientAddress` のまま維持する。DS の同じ送信元ポートからの UDP は固定ソケットを使って target へ送信する。停止中、ステート読込中の受信は配送しない。外部サービスは Hello 等を再送すること。固定ポートを同じ OS の同じ IP:port に別プロセスと重複 bind しない。`--udp-listen 225.225.225.225:58881` でマルチキャストグループにも参加できる（OSの既定インターフェース）。DS 発のマルチキャスト宛先はそのまま送信する。複数IPの同一ポートに対する区別不能な返信は、誤ったIPから送信せず当該返信だけ拒否する。
+プロキシは起動時に指定されたUDPソケットを開く。AP 作成時に SSID、BSSID、インスタンス番号、AP/DSの仮想IPを送り、プロキシが実際に登録した固定ポートを `ap.proxyUdpPorts` で確認できる。省略時は未使用の待ち受けポートを自動登録する。`proxyUdpPorts: [58881]` で対象を限定でき、`[]` で自動登録を無効化できる。v4 の相手では明示指定を使う。外部サービスはプロキシの待ち受け IP:58881 に送信する。AP 登録前に受け取ったUDPもバッファから配送する。MAC 未学習時は Ethernet ブロードキャストで送信し、IPv4 の宛先は `clientAddress` とする。DS からの返信は固定ソケットから元の受信元へ送信する。固定ポートを同じ OS の同じ IP:port に別プロセスと重複 bind しない。`--udp-listen 225.225.225.225:58881` でマルチキャストグループにも参加できる（OSの既定インターフェース）。DS 発のマルチキャスト宛先はそのまま送信する。複数IPの同一ポートに対する区別不能な返信は、誤ったIPから送信せず当該返信だけ拒否する。
 
 元のらくらく無線スタートの Python 版は `server/rakuraku_wireless_start.py`。外部アプリとプロキシを同一 PC で起動する場合は、別のローカル IP に同じポートを bind する。
 

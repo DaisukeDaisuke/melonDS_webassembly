@@ -22,7 +22,7 @@ void (async () => {
     if (config.security !== 'open' || config.key !== '') throw Error('Proxy mode requires open security');
     const radio = { instanceId: config.instanceId, channel: config.channel, proxy: config.proxy };
     const final = await virtual.createAccessPoint({ ...radio, ssid: config.ssid, network: config.network,
-      bssid: config.bssid ?? '02:f0:77:77:77:78' });
+      bssid: config.bssid ?? '02:f0:77:77:77:78', proxyUdpPorts: [] });
     let setup;
     try {
       setup = await virtual.createAccessPoint({ ...radio, ssid: config.setupSsid,

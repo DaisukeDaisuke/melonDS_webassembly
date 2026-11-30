@@ -113,7 +113,7 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
   }
   async function createAccessPoint(options = {}) {
     const { instanceId: id, ssid, security = 'open', key = '', channel = 6, bssid,
-      network = {}, udp = {}, tcp = {}, proxy: proxyUrl, proxyUdpPorts = [] } = options;
+      network = {}, udp = {}, tcp = {}, proxy: proxyUrl, proxyUdpPorts } = options;
     instanceId(id);
     const ssidBytes = apBytes(ssid).slice();
     const ssidKey = ssidBytes.join(',');
@@ -123,10 +123,14 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
     const tcpListeners = handlersByPort(tcp, listener => typeof listener === 'function' ? listener : listener?.onData ?? listener?.handlePacket);
     if (config.dhcp && udpHandlers.has(67)) throw new RangeError('UDP port 67 is reserved by this AP’s DHCP server');
     const proxied = proxyUrl !== undefined;
-    if (!Array.isArray(proxyUdpPorts) || proxyUdpPorts.length > 128) throw new TypeError('proxyUdpPorts must be an array of at most 128 UDP ports');
-    const fixedPorts = [...new Set(proxyUdpPorts.map(portNumber))];
-    if (fixedPorts.length && !proxied) throw new TypeError('proxyUdpPorts requires proxy');
-    if (fixedPorts.some(port => udpHandlers.has(port) || (config.dhcp && port === 67))) {
+    if (proxyUdpPorts !== undefined && (!Array.isArray(proxyUdpPorts) || proxyUdpPorts.length > 128)) {
+      throw new TypeError('proxyUdpPorts must be an array of at most 128 UDP ports');
+    }
+    const fixedPorts = proxyUdpPorts && [...new Set(proxyUdpPorts.map(portNumber))];
+    if (fixedPorts?.length && !proxied) throw new TypeError('proxyUdpPorts requires proxy');
+    const excluded = [...udpHandlers.keys()];
+    if (config.dhcp) excluded.push(67);
+    if (fixedPorts?.some(port => excluded.includes(port))) {
       throw new RangeError('Fixed UDP ports cannot overlap local UDP/DHCP handlers');
     }
     if (proxied && typeof proxyUrl !== 'string') throw new TypeError('AP proxy must be a WebSocket URL');
@@ -155,7 +159,11 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
         const guard = proxied ? () => currentTraffic(epoch) : undefined;
         return sendFrames(id, data, mac, guard);
       };
-      const proxy = proxied ? await connectApWebSocket(proxyUrl) : null;
+      const proxy = proxied ? await connectApWebSocket(proxyUrl, ({ protocol, direction, source, destination, length }) => {
+        onEvent({ type: 'wifi-log', instanceId: id, direction, bssid: mac, packetType: protocol,
+          timestamp: new Date().toLocaleTimeString(), logical: true, length,
+          decoded: { protocol, source, destination } });
+      }) : null;
       if (proxy && closed) {
         proxy.close();
         throw Error('The virtual network is closed');
@@ -209,16 +217,19 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
       points.set(macKey, point);
       accessPoints.set(id, points);
       if (suspended) point.suspend();
-      if (fixedPorts.length) {
+      let registeredPorts;
+      if (proxy) {
         try {
-          await proxy.listenUdp(fixedPorts, async ({ sourcePort, port, data }) => {
+          registeredPorts = await proxy.registerAccessPoint(fixedPorts, async ({ sourcePort, port, data }) => {
             const epoch = generation;
-            if (!currentTraffic(epoch) || paused || suspended) return;
+            while (paused && currentTraffic(epoch)) await paused;
+            if (!currentTraffic(epoch)) return;
             // No DS-originated ARP or UDP is needed: target the configured guest IP.
             // Broadcast only the Ethernet destination until the guest MAC is learned.
             await emitFrame(lan.sendUdp({ address: config.clientAddress, sourcePort,
               port, data, allowUnresolvedClient: true }));
-          });
+          }, { instanceId: id, ssid: ssidBytes, bssid: mac, address: ipv4(config.address),
+            clientAddress: ipv4(config.clientAddress), excluded });
         } catch (error) {
           try { await api.removeAccessPoint({ instanceId: id, slot }); }
           finally {
@@ -231,6 +242,7 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
       }
       return Object.freeze({ instanceId: id, ssid, security, channel, bssid: mac.map(n => n.toString(16).padStart(2, '0')).join(':'),
         network: Object.freeze(config),
+        ...(proxy && { proxyUdpPorts: Object.freeze(registeredPorts ?? []) }),
         async sendUdp(message) {
           if (suspended) throw Error('Virtual network is suspended');
           return emitFrame(lan.sendUdp({ ...message, data: opaquePayload(message.data) }));
@@ -349,10 +361,8 @@ export function createVirtualNetwork(api, { onEvent = () => {} } = {}) {
         await emitFrame(frame);
       }
     }).catch(error => {
-      if (!point?.proxied) {
-        diagnostic(event.instanceId, 'ERROR', error.message || String(error));
-        console.error('Virtual network server error', error);
-      }
+      diagnostic(event.instanceId, 'ERROR', error.message || String(error));
+      console.error('Virtual network server error', error);
     });
     pending.set(id, work);
     work.finally(() => { if (pending.get(id) === work) pending.delete(id); }).catch(() => {});
